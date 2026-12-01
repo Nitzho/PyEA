@@ -503,9 +503,9 @@ def unpack_candles(rates):
     return times, opens, highs, lows, closes
 
 
-def detect_crt_daily_bias(mt5, broker_symbol):
+def detect_h1_crt_bias(mt5, broker_symbol):
     """
-    Candle Range Theory (CRT) daily directional bias derived from H1 candles:
+    H1 fallback bias, used only when the daily candles give no clear signal:
     - Looks at recent H1 candle ranges and liquidity sweeps + range expansion direction.
     """
     h1_rates = mt5.copy_rates_from_pos(broker_symbol, mt5.TIMEFRAME_H1, 0, 36)
@@ -542,6 +542,53 @@ def detect_crt_daily_bias(mt5, broker_symbol):
         }
 
     return {"bias": "NEUTRAL", "reason": "Inside H1 CRT range without clear directional sweep", "confidence": 50}
+
+
+def detect_daily_crt_bias(mt5, broker_symbol):
+    """
+    Daily Candle Range Theory bias from D1 candles (C1 = range candle, C2 = last closed day, C3 = today).
+    - C2 swept C1's low and closed back inside C1's range -> BUY (false breakdown, targets C1 high).
+    - C2 swept C1's high and closed back inside C1's range -> SELL.
+    - C2 closed beyond C1's high/low (a real breakout close) -> continuation BUY / SELL.
+    - Otherwise today (C3) sweeping C2's low and trading back above it -> BUY, sweeping C2's high and back below -> SELL.
+    Returns None when the daily candles give no clear signal.
+    """
+    rates = mt5.copy_rates_from_pos(broker_symbol, mt5.TIMEFRAME_D1, 0, 6)
+    if rates is None or len(rates) < 4:
+        return None
+    _, o, h, l, c = unpack_candles(rates)
+    c1h, c1l = h[-3], l[-3]
+    c2h, c2l, c2c, c2o = h[-2], l[-2], c[-2], o[-2]
+    c3h, c3l, c3c = h[-1], l[-1], c[-1]
+
+    if c2l < c1l and c1l < c2c <= c1h:
+        return {"bias": "BUY", "confidence": 88, "reason": "D1 CRT: yesterday swept C1 low and closed back inside the range", "target": c1h}
+    if c2h > c1h and c1l <= c2c < c1h:
+        return {"bias": "SELL", "confidence": 88, "reason": "D1 CRT: yesterday swept C1 high and closed back inside the range", "target": c1l}
+    if c2c > c1h:
+        return {"bias": "BUY", "confidence": 78, "reason": "D1 CRT: yesterday closed above C1 high (breakout continuation)", "target": None}
+    if c2c < c1l:
+        return {"bias": "SELL", "confidence": 78, "reason": "D1 CRT: yesterday closed below C1 low (breakout continuation)", "target": None}
+    if c3l < c2l and c3c > c2l:
+        return {"bias": "BUY", "confidence": 72, "reason": "D1 CRT: today swept yesterday's low and is trading back above it", "target": c2h}
+    if c3h > c2h and c3c < c2h:
+        return {"bias": "SELL", "confidence": 72, "reason": "D1 CRT: today swept yesterday's high and is trading back below it", "target": c2l}
+    return None
+
+
+def detect_crt_daily_bias(mt5, broker_symbol):
+    """Daily bias: D1 Candle Range Theory first, H1 structure only as a fallback."""
+    try:
+        daily = detect_daily_crt_bias(mt5, broker_symbol)
+    except Exception as e:
+        log_event("WARN", "CRT_BIAS", f"{broker_symbol} daily bias failed, using H1 fallback: {e}")
+        daily = None
+    if daily:
+        return daily
+    h1 = detect_h1_crt_bias(mt5, broker_symbol)
+    h1["reason"] = "D1 inside/no signal; " + h1["reason"]
+    h1["confidence"] = min(h1.get("confidence", 50), 65)
+    return h1
 
 
 def detect_htf_poi(mt5, broker_symbol, crt_bias="NEUTRAL"):
@@ -1075,7 +1122,8 @@ TIMEFRAME_ROLES = [
     ("M5",  "TIMEFRAME_M5",  100, "5-min heartbeat cadence (scan runs every 5 min; no candles read at M5 now)"),
     ("M15", "TIMEFRAME_M15", 30,  "15-min execution: tight LTF SMC entry / stop loss"),
     ("M30", "TIMEFRAME_M30", 100, "Discovery lab history (7000 bars wanted) + live check of promoted strategies"),
-    ("H1",  "TIMEFRAME_H1",  48,  "15-min execution: CRT daily bias + HTF POI target; trade guardian"),
+    ("H1",  "TIMEFRAME_H1",  48,  "15-min execution: HTF POI target; trade guardian; fallback bias"),
+    ("D1",  "TIMEFRAME_D1",  6,   "Daily CRT bias (C1/C2/C3 candle range model)"),
 ]
 
 
