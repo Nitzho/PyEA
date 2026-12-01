@@ -52,7 +52,9 @@ SERVER = os.environ.get("MT5_SERVER", "")
 API_SECRET = os.environ.get("API_SECRET", "")
 MT5_PATH = "C:\\Program Files\\MetaTrader 5\\terminal64.exe"
 
-STATE_FILE = os.environ.get("STRATEGY_STATE_PATH", "/tmp/strategy_lab_state.json")
+# Persistent memory: use the mounted Railway volume (/data) when present, so learning survives restarts.
+_DEFAULT_STATE = "/data/strategy_lab_state.json" if os.path.isdir("/data") else "/tmp/strategy_lab_state.json"
+STATE_FILE = os.environ.get("STRATEGY_STATE_PATH", _DEFAULT_STATE)
 
 scan_lock = threading.Lock()
 state_lock = threading.Lock()
@@ -85,14 +87,23 @@ def load_state():
                     return base
             except Exception as e:
                 log_event("ERROR", "STATE", f"Failed reading state file, resetting: {e}")
+                try:
+                    os.replace(STATE_FILE, STATE_FILE + ".corrupt")
+                except Exception:
+                    pass
         return default_state()
 
 
 def save_state(state):
     with state_lock:
         try:
-            with open(STATE_FILE, "w", encoding="utf-8") as f:
+            os.makedirs(os.path.dirname(STATE_FILE) or ".", exist_ok=True)
+            tmp_path = STATE_FILE + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(state, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, STATE_FILE)
         except Exception as e:
             log_event("ERROR", "STATE", f"Failed saving state file: {e}")
 
@@ -901,7 +912,7 @@ def learn_from_live_results(mt5, state):
     now = datetime.now(timezone.utc)
     seen = state.setdefault("live_deals_seen", [])
     try:
-        deals = mt5.history_deals_get(now - timedelta(days=7), now)
+        deals = mt5.history_deals_get(int((now - timedelta(days=7)).timestamp()), int((now + timedelta(days=1)).timestamp()))
     except Exception as e:
         log_event("WARN", "LEARN", f"Could not read deal history: {e}")
         return
@@ -1017,7 +1028,7 @@ def monitor_active_trades_and_reentries(mt5, state):
             last_sl = mem.get("last_sl")
             last_tp = mem.get("last_tp")
 
-            deals = mt5.history_deals_get(now - timedelta(minutes=20), now)
+            deals = mt5.history_deals_get(int((now - timedelta(minutes=20)).timestamp()), int((now + timedelta(days=1)).timestamp()))
             sl_swept = False
             if deals:
                 for d in deals:
