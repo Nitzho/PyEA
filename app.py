@@ -1449,6 +1449,49 @@ def force_test_trade():
         close_mt5(mt5)
 
 
+@app.route("/close-force-trades", methods=["GET"])
+def close_force_trades():
+    """Closes only positions opened by /force-trade (comment 'Force Test')."""
+    if not is_authorized():
+        return jsonify({"error": "Unauthorized"}), 401
+    mt5 = None
+    results = []
+    try:
+        mt5 = connect_and_login()
+        for pos in get_open_ea_positions(mt5):
+            if "Force Test" not in str(pos.comment):
+                continue
+            tick = mt5.symbol_info_tick(pos.symbol)
+            is_buy = int(pos.type) == int(mt5.POSITION_TYPE_BUY)
+            ok, retcode = False, None
+            for filling in (mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_RETURN):
+                res = mt5.order_send({
+                    "action": mt5.TRADE_ACTION_DEAL,
+                    "symbol": pos.symbol,
+                    "volume": float(pos.volume),
+                    "type": mt5.ORDER_TYPE_SELL if is_buy else mt5.ORDER_TYPE_BUY,
+                    "position": int(pos.ticket),
+                    "price": float(tick.bid) if is_buy else float(tick.ask),
+                    "deviation": 30,
+                    "magic": MAGIC_NUMBER,
+                    "comment": "Close force test",
+                    "type_time": mt5.ORDER_TIME_GTC,
+                    "type_filling": filling,
+                })
+                retcode = getattr(res, "retcode", None)
+                if res is not None and retcode == mt5.TRADE_RETCODE_DONE:
+                    ok = True
+                    break
+            results.append({"ticket": int(pos.ticket), "closed": ok, "retcode": retcode})
+            log_event("INFO", "FORCE_TRADE", f"Close force-test ticket {pos.ticket}: {'closed' if ok else 'failed'}", {"retcode": retcode})
+        return jsonify({"success": True, "results": results}), 200
+    except Exception as e:
+        log_event("ERROR", "FORCE_TRADE", str(e))
+        return jsonify({"success": False, "error": str(e), "results": results}), 200
+    finally:
+        close_mt5(mt5)
+
+
 @app.route("/debug/mt5", methods=["GET"])
 def debug_mt5():
     """Terminal diagnostics: wine processes and the tail of the terminal logs."""
