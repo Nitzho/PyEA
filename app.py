@@ -901,7 +901,7 @@ def learn_from_live_results(mt5, state):
     now = datetime.now(timezone.utc)
     seen = state.setdefault("live_deals_seen", [])
     try:
-        deals = mt5.history_deals_get(now - timedelta(days=7), now)
+        deals = mt5.history_deals_get(int((now - timedelta(days=7)).timestamp()), int((now + timedelta(days=1)).timestamp()))
     except Exception as e:
         log_event("WARN", "LEARN", f"Could not read deal history: {e}")
         return
@@ -1017,7 +1017,7 @@ def monitor_active_trades_and_reentries(mt5, state):
             last_sl = mem.get("last_sl")
             last_tp = mem.get("last_tp")
 
-            deals = mt5.history_deals_get(now - timedelta(minutes=20), now)
+            deals = mt5.history_deals_get(int((now - timedelta(minutes=20)).timestamp()), int((now + timedelta(days=1)).timestamp()))
             sl_swept = False
             if deals:
                 for d in deals:
