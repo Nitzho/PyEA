@@ -33,6 +33,12 @@ PEAK_RISK_MIN_PCT = _env_float("PEAK_RISK_MIN_PCT", 35)
 PEAK_RISK_MAX_PCT = _env_float("PEAK_RISK_MAX_PCT", 40)
 OFFPEAK_RISK_PCT = _env_float("OFFPEAK_RISK_PCT", 5)
 MIN_STRATEGY_WIN_RATE = _env_float("MIN_STRATEGY_WIN_RATE", 90)
+# Quality tiers inside the peak window: >= HIGH -> total open risk up to PEAK_RISK_MAX_PCT (40),
+# >= MIN (but < HIGH) -> up to PEAK_RISK_MIN_PCT (35), below MIN -> no trade.
+QUALITY_HIGH = _env_float("QUALITY_HIGH", 90)
+QUALITY_MIN = _env_float("QUALITY_MIN", 70)
+# TEMPORARY live test: set TEST_ALL_HOURS=1 to trade 24/7 (incl. weekends). Remove the variable to restore the 06-22 UTC Mon-Fri window.
+TEST_ALL_HOURS = os.environ.get("TEST_ALL_HOURS", "").strip().lower() in ("1", "true", "yes")
 
 # Login details come only from Railway variables. No defaults live in the code.
 MISSING_ENV = [n for n in ("MT5_ACCOUNT_ID", "MT5_PASSWORD", "MT5_SERVER", "API_SECRET") if not os.environ.get(n, "").strip()]
@@ -255,6 +261,8 @@ def default_state():
 
 def is_market_open():
     """Checks if current UTC time is inside the trading window (default Mon-Fri 06:00-22:00 UTC)."""
+    if TEST_ALL_HOURS:
+        return True
     now = datetime.now(timezone.utc)
     if now.weekday() in (5, 6):
         return False
@@ -269,20 +277,37 @@ def is_peak_hours():
     return PEAK_START <= now.time() < PEAK_END
 
 
-def current_risk_pct(win_rate=None):
-    """Target risk for one new trade: 5% outside peak; 35-40% inside peak (scaled by win rate). Always limited by total_risk_cap_pct()."""
+DEFAULT_QUALITY = 75.0  # used for trades with no quality score (re-entries, force test)
+
+
+def total_risk_cap_pct(quality=None):
+    """Max summed risk of ALL open EA trades. Peak hours: 40% if quality >= 90, 35% if 70-90, 0 below 70. Off-peak: 5%."""
     if not is_peak_hours():
         return OFFPEAK_RISK_PCT
-    if win_rate is None:
+    q = DEFAULT_QUALITY if quality is None else float(quality)
+    if q >= QUALITY_HIGH:
+        return PEAK_RISK_MAX_PCT
+    if q >= QUALITY_MIN:
         return PEAK_RISK_MIN_PCT
-    span = max(0.0, 100.0 - MIN_STRATEGY_WIN_RATE) or 1.0
-    frac = min(1.0, max(0.0, (float(win_rate) - MIN_STRATEGY_WIN_RATE) / span))
-    return round(PEAK_RISK_MIN_PCT + frac * (PEAK_RISK_MAX_PCT - PEAK_RISK_MIN_PCT), 2)
+    return 0.0
 
 
-def total_risk_cap_pct():
-    """Maximum summed risk of ALL open EA trades: 40% in peak hours, 5% outside them."""
-    return PEAK_RISK_MAX_PCT if is_peak_hours() else OFFPEAK_RISK_PCT
+def current_risk_pct(quality=None):
+    """Target risk for one new trade = the tier cap; send_headway_mt5_trade trims it to what is left under the cap."""
+    return total_risk_cap_pct(quality)
+
+
+def smc_quality(state, symbol, action, crt_bias, entry, sl, tp):
+    """0-100 quality of an SMC setup: base 60 + up to 15 for reward:risk beyond 2 + 15 if CRT bias agrees.
+    Once the symbol has >= 5 closed live SMC trades the score is averaged with its live win rate (continuous learning)."""
+    risk = abs(float(entry) - float(sl)) or 1e-9
+    rr = abs(float(tp) - float(entry)) / risk
+    score = 60.0 + min(15.0, max(0.0, (rr - 2.0) * 5.0)) + (15.0 if crt_bias == action else 0.0)
+    st = state.get("smc_stats", {}).get(symbol)
+    if st and st["wins"] + st["losses"] >= 5:
+        live = st["wins"] / (st["wins"] + st["losses"]) * 100.0
+        score = 0.5 * score + 0.5 * live
+    return round(score, 1)
 
 
 def _loss_per_lot(sym_info, entry, sl):
@@ -352,7 +377,7 @@ def has_open_position(mt5, broker_symbol):
 
 
 # --- ORDER EXECUTION & MODIFICATION ---
-def send_headway_mt5_trade(mt5, broker_symbol, action, sl, tp, comment="Railway SMC EA", risk_pct=None):
+def send_headway_mt5_trade(mt5, broker_symbol, action, sl, tp, comment="Railway SMC EA", risk_pct=None, quality=None):
     """Sends a market order. risk_pct sizes the lot to that % of equity; None keeps the minimum lot."""
     try:
         mt5.symbol_select(broker_symbol, True)
@@ -371,17 +396,20 @@ def send_headway_mt5_trade(mt5, broker_symbol, action, sl, tp, comment="Railway 
         if risk_pct is not None:
             acct = mt5.account_info()
             equity = float(acct.equity) if acct else 0.0
-            remaining = total_risk_cap_pct() - open_risk_pct(mt5, equity)
+            remaining = total_risk_cap_pct(quality) - open_risk_pct(mt5, equity)
             risk_pct = min(float(risk_pct), remaining)
+            if total_risk_cap_pct(quality) <= 0:
+                log_event("INFO", "QUALITY", f"{broker_symbol} trade skipped: quality {quality} below {QUALITY_MIN}")
+                return {"success": False, "error": "quality below minimum"}
             if risk_pct < 0.5:
-                log_event("WARN", "RISK_CAP", f"{broker_symbol} trade skipped: open trades already use the {total_risk_cap_pct()}% total risk cap")
+                log_event("WARN", "RISK_CAP", f"{broker_symbol} trade skipped: open trades already use the {total_risk_cap_pct(quality)}% total risk cap")
                 return {"success": False, "error": "total open risk cap reached"}
             vol, sizing = calc_volume_for_risk(mt5, sym_info, order_type, price, sl, float(risk_pct))
             if vol is None:
                 log_event("WARN", "RISK_SIZING", f"{broker_symbol} trade skipped: {sizing}")
                 return {"success": False, "error": f"risk sizing refused: {sizing}"}
-            if sizing["open_risk_pct"] + sizing["risk_pct_actual"] > total_risk_cap_pct() + 0.5:
-                log_event("WARN", "RISK_CAP", f"{broker_symbol} trade skipped: open risk {sizing['open_risk_pct']}% + new {sizing['risk_pct_actual']}% exceeds cap {total_risk_cap_pct()}%")
+            if sizing["open_risk_pct"] + sizing["risk_pct_actual"] > total_risk_cap_pct(quality) + 0.5:
+                log_event("WARN", "RISK_CAP", f"{broker_symbol} trade skipped: open risk {sizing['open_risk_pct']}% + new {sizing['risk_pct_actual']}% exceeds cap {total_risk_cap_pct(quality)}%")
                 return {"success": False, "error": "total open risk cap reached"}
             volume = vol
             log_event("INFO", "RISK_SIZING", f"{broker_symbol} sized {volume} lots", sizing)
@@ -839,12 +867,16 @@ def try_promoted_strategy_trade(mt5, state, broker_symbol):
         if not sig:
             continue
         meta["last_exec_bar"] = bar_time
+        lab_q = float(meta.get("win_rate", 0))
+        if meta.get("live_wins", 0) + meta.get("live_losses", 0) >= 5:
+            lab_q = 0.5 * lab_q + 0.5 * float(meta.get("live_win_rate", lab_q))
         rationale = f"Promoted {pat['id']} (1:{int(sig['rr'])} RR | {meta.get('win_rate')}% win rate)"
         log_trade_to_console(broker_symbol, sig["action"], sig["entry"], sig["sl"], sig["tp"], rationale)
         res = send_headway_mt5_trade(
             mt5, broker_symbol, sig["action"], sig["sl"], sig["tp"],
             comment=f"LAB_{pat['id']}",
-            risk_pct=current_risk_pct(meta.get("win_rate"))
+            risk_pct=current_risk_pct(lab_q),
+            quality=lab_q
         )
         log_event("INFO", "EXECUTION", f"{broker_symbol} Promoted Strategy execution", res)
         return bool(res.get("success"))
@@ -887,6 +919,16 @@ def learn_from_live_results(mt5, state):
                     pat_id = str(o.comment)[4:]
                     break
             if not pat_id:
+                opener = next((o for o in deals if o.position_id == d.position_id and o.entry == mt5.DEAL_ENTRY_IN
+                               and str(o.comment).startswith("CRT")), None)
+                if opener:
+                    st = state.setdefault("smc_stats", {}).setdefault(d.symbol, {"wins": 0, "losses": 0})
+                    if float(d.profit) > 0:
+                        st["wins"] += 1
+                    else:
+                        st["losses"] += 1
+                    n = st["wins"] + st["losses"]
+                    log_event("INFO", "LEARN", f"SMC {d.symbol} live result {'WIN' if d.profit > 0 else 'LOSS'} ({round(st['wins']/n*100, 1)}% over {n} live trades)")
                 continue
             meta = state["discovered_strategies"].get(f"{pat_id}_{d.symbol}")
             if not meta:
@@ -1136,6 +1178,9 @@ def background_scan_and_trade():
                             smc_setup["tp"],
                             smc_setup["rationale"]
                         )
+                        q = smc_quality(state, broker_symbol, smc_setup["action"], crt_info["bias"],
+                                        smc_setup["entry"], smc_setup["sl"], smc_setup["tp"])
+                        log_event("INFO", "QUALITY", f"{broker_symbol} SMC setup quality {q}")
                         res = send_headway_mt5_trade(
                             mt5,
                             broker_symbol,
@@ -1143,7 +1188,8 @@ def background_scan_and_trade():
                             smc_setup["sl"],
                             smc_setup["tp"],
                             comment="CRT HTF-LTF SMC",
-                            risk_pct=current_risk_pct()
+                            risk_pct=current_risk_pct(q),
+                            quality=q
                         )
                         log_event("INFO", "EXECUTION", f"{broker_symbol} SMC execution result", res)
                         continue
@@ -1207,6 +1253,7 @@ def status():
         "market_open": is_market_open(),
         "peak_hours": is_peak_hours(),
         "risk_pct_now": current_risk_pct(),
+        "test_all_hours": TEST_ALL_HOURS,
         "total_open_risk_cap_pct": total_risk_cap_pct(),
         "missing_env": MISSING_ENV,
         "utc_time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
