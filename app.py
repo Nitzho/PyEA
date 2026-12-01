@@ -52,7 +52,9 @@ SERVER = os.environ.get("MT5_SERVER", "")
 API_SECRET = os.environ.get("API_SECRET", "")
 MT5_PATH = "C:\\Program Files\\MetaTrader 5\\terminal64.exe"
 
-STATE_FILE = os.environ.get("STRATEGY_STATE_PATH", "/tmp/strategy_lab_state.json")
+# Persistent memory: use the mounted Railway volume (/data) when present, so learning survives restarts.
+_DEFAULT_STATE = "/data/strategy_lab_state.json" if os.path.isdir("/data") else "/tmp/strategy_lab_state.json"
+STATE_FILE = os.environ.get("STRATEGY_STATE_PATH", _DEFAULT_STATE)
 
 scan_lock = threading.Lock()
 state_lock = threading.Lock()
@@ -85,14 +87,23 @@ def load_state():
                     return base
             except Exception as e:
                 log_event("ERROR", "STATE", f"Failed reading state file, resetting: {e}")
+                try:
+                    os.replace(STATE_FILE, STATE_FILE + ".corrupt")
+                except Exception:
+                    pass
         return default_state()
 
 
 def save_state(state):
     with state_lock:
         try:
-            with open(STATE_FILE, "w", encoding="utf-8") as f:
+            os.makedirs(os.path.dirname(STATE_FILE) or ".", exist_ok=True)
+            tmp_path = STATE_FILE + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(state, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, STATE_FILE)
         except Exception as e:
             log_event("ERROR", "STATE", f"Failed saving state file: {e}")
 
