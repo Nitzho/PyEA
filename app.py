@@ -1016,6 +1016,57 @@ def monitor_active_trades_and_reentries(mt5, state):
                 guardian[broker_symbol] = mem
 
 
+# --- TIMEFRAME ROLES & SELF-CHECK ---
+# What each chart timeframe is used for, and how many bars that job needs at minimum.
+TIMEFRAME_ROLES = [
+    ("M5",  "TIMEFRAME_M5",  100, "5-min heartbeat cadence (scan runs every 5 min; no candles read at M5 now)"),
+    ("M15", "TIMEFRAME_M15", 30,  "15-min execution: tight LTF SMC entry / stop loss"),
+    ("M30", "TIMEFRAME_M30", 100, "Discovery lab history (7000 bars wanted) + live check of promoted strategies"),
+    ("H1",  "TIMEFRAME_H1",  48,  "15-min execution: CRT daily bias + HTF POI target; trade guardian"),
+]
+
+
+def check_all_timeframes(mt5, symbols=None):
+    """Fetches the minimum bars each timeframe needs for every symbol. Returns a report dict."""
+    report = {}
+    for base_symbol in (symbols or BASE_SYMBOLS):
+        broker_symbol = f"{base_symbol}{SYMBOL_SUFFIX}"
+        sym_report = {}
+        try:
+            selected = bool(mt5.symbol_select(broker_symbol, True))
+        except Exception as e:
+            selected = False
+            sym_report["error"] = str(e)
+        sym_report["symbol_selected"] = selected
+        if selected:
+            for tf_name, tf_attr, needed, role in TIMEFRAME_ROLES:
+                try:
+                    rates = mt5.copy_rates_from_pos(broker_symbol, getattr(mt5, tf_attr), 0, needed)
+                    got = 0 if rates is None else len(rates)
+                    sym_report[tf_name] = {"bars": got, "needed": needed, "ok": got >= needed, "role": role}
+                except Exception as e:
+                    sym_report[tf_name] = {"bars": 0, "needed": needed, "ok": False, "role": role, "error": str(e)}
+        report[broker_symbol] = sym_report
+    return report
+
+
+def log_timeframe_check(mt5):
+    """Logs one [TF_CHECK] line per symbol, WARN if any timeframe is short of bars."""
+    report = check_all_timeframes(mt5)
+    for broker_symbol, sym in report.items():
+        if not sym.get("symbol_selected"):
+            log_event("WARN", "TF_CHECK", f"{broker_symbol} could not be selected in Market Watch", sym)
+            continue
+        parts = []
+        all_ok = True
+        for tf_name, _, _, _ in TIMEFRAME_ROLES:
+            r = sym.get(tf_name, {})
+            all_ok = all_ok and r.get("ok", False)
+            parts.append(f"{tf_name}={r.get('bars', 0)}/{r.get('needed')}{'' if r.get('ok') else ' FAIL'}")
+        log_event("INFO" if all_ok else "WARN", "TF_CHECK", f"{broker_symbol} " + " ".join(parts))
+    return report
+
+
 # --- BACKGROUND SCANNERS (5-MIN WATCHDOG + 15-MIN EXECUTION) ---
 def five_minute_market_watch():
     """Runs every 5 minutes: discovery lab, learning from live results, trade guardian, then places promoted-strategy trades."""
@@ -1024,6 +1075,11 @@ def five_minute_market_watch():
     mt5 = None
     try:
         mt5 = connect_and_login()
+        if datetime.now(timezone.utc).minute % 15 < 5:
+            try:
+                log_timeframe_check(mt5)
+            except Exception as e:
+                log_event("WARN", "TF_CHECK", f"Timeframe self-check failed: {e}")
         state = load_state()
         run_5min_discovery_and_shadow_test(mt5, state)
         learn_from_live_results(mt5, state)
@@ -1239,6 +1295,24 @@ def view_logs():
         "count": len(logs[:limit]),
         "logs": logs[:limit]
     }), 200
+
+
+@app.route("/timeframes", methods=["GET"])
+def timeframes_route():
+    if not is_authorized():
+        return jsonify({"error": "Unauthorized"}), 401
+    mt5 = None
+    try:
+        mt5 = connect_and_login()
+        return jsonify({
+            "roles": {n: r for n, _, _, r in TIMEFRAME_ROLES},
+            "report": check_all_timeframes(mt5),
+        }), 200
+    except Exception as e:
+        log_event("ERROR", "API_TIMEFRAMES", str(e))
+        return jsonify({"success": False, "error": str(e)}), 500
+    finally:
+        close_mt5(mt5)
 
 
 @app.route("/strategy-lab", methods=["GET"])
