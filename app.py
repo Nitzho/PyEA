@@ -308,13 +308,13 @@ def current_risk_pct(quality=None):
     return total_risk_cap_pct(quality)
 
 
-def smc_quality(state, symbol, action, crt_bias, entry, sl, tp):
+def smc_quality(state, symbol, action, crt_bias, entry, sl, tp, model=""):
     """0-100 quality of an SMC setup: base 60 + up to 15 for reward:risk beyond 2 + 15 if CRT bias agrees.
     Once the symbol has >= 5 closed live SMC trades the score is averaged with its live win rate (continuous learning)."""
     risk = abs(float(entry) - float(sl)) or 1e-9
     rr = abs(float(tp) - float(entry)) / risk
     score = 60.0 + min(15.0, max(0.0, (rr - 2.0) * 5.0)) + (15.0 if crt_bias == action else 0.0)
-    st = state.get("smc_stats", {}).get(symbol)
+    st = state.get("smc_stats", {}).get(symbol + ("|CT" if model == "CT" else ""))
     if st and st["wins"] + st["losses"] >= 5:
         live = st["wins"] / (st["wins"] + st["losses"]) * 100.0
         score = 0.5 * score + 0.5 * live
@@ -655,6 +655,102 @@ def detect_htf_poi(mt5, broker_symbol, crt_bias="NEUTRAL"):
     return None
 
 
+def _ct_find_setup(opens, highs, lows, closes, pivot=2, max_age=40):
+    """ChartTactix entry model, bullish form: Liquidity Sweep -> Market Structure Shift -> Fair Value Gap -> retracement.
+    Arrays are oldest->newest; the last element is the still-forming bar and is used only as the current price.
+    Returns {"entry","sl","fvg_low","fvg_high","sweep_low"} or None. Bearish setups call this on mirrored (negated) prices."""
+    n = len(closes) - 1  # index of the forming bar; analyse closed bars 0..n-1
+    if n < 40:
+        return None
+    last = n - 1
+    bodies = [abs(closes[i] - opens[i]) for i in range(max(0, last - 20), last + 1)]
+    avg_body = sum(bodies) / len(bodies) if bodies else 0.0
+    if avg_body <= 0:
+        return None
+    swing_lows = [i for i in range(pivot, last - pivot + 1)
+                  if all(lows[i] < lows[i - k] and lows[i] <= lows[i + k] for k in range(1, pivot + 1))]
+    swing_highs = [i for i in range(pivot, last - pivot + 1)
+                   if all(highs[i] > highs[i - k] and highs[i] >= highs[i + k] for k in range(1, pivot + 1))]
+    for j in range(last, max(pivot + 1, last - max_age), -1):
+        # sweep bar j takes out an earlier swing low: wick sweep (close back above) or out-and-in candle (next bar closes back above)
+        level = None
+        for s_idx in reversed([i for i in swing_lows if i < j - 1]):
+            lv = lows[s_idx]
+            if min(lows[s_idx + 1:j], default=lv + 1) < lv:
+                continue  # that low was already taken out before bar j
+            if (lows[j] < lv and closes[j] >= lv) or (closes[j] < lv and j + 1 <= last and closes[j + 1] > lv):
+                level = lv
+                break
+        if level is None:
+            continue
+        # structure to break: the most recent swing high before the sweep
+        highs_before = [i for i in swing_highs if i < j]
+        if not highs_before:
+            continue
+        break_level = highs[highs_before[-1]]
+        k = next((x for x in range(j + 1, last + 1)
+                  if closes[x] > break_level and (closes[x] - opens[x]) >= 1.2 * avg_body), None)
+        if k is None:
+            continue
+        # latest bullish FVG created inside the displacement that broke structure
+        fvg = None
+        for m in range(k, j, -1):  # m is the middle (displacement) bar of the three-bar gap
+            if m + 1 <= last and lows[m + 1] > highs[m - 1]:
+                fvg = (highs[m - 1], lows[m + 1])
+                break
+        if not fvg:
+            continue
+        fvg_low, fvg_high = fvg
+        after = range(k + 1, last + 1)
+        if any(closes[x] < fvg_low for x in after) or any(closes[x] < level for x in range(j, last + 1)):
+            continue  # setup invalidated
+        price = closes[-1]
+        if not (fvg_low <= price <= fvg_high):
+            continue  # not retraced into the FVG yet
+        sweep_low = min(lows[j:k + 1])
+        return {"entry": price, "sl": sweep_low, "fvg_low": fvg_low, "fvg_high": fvg_high, "sweep_low": sweep_low}
+    return None
+
+
+def evaluate_chartactix_entry(mt5, broker_symbol, htf_poi, crt_bias):
+    """ChartTactix SMC (primary model): H1 point of interest for context, M5 liquidity sweep + structure shift + FVG
+    retracement for the entry, stop beyond the swept swing, target 1:2 RR."""
+    if htf_poi["bias"] not in ("BUY", "SELL"):
+        return None
+    rates = mt5.copy_rates_from_pos(broker_symbol, mt5.TIMEFRAME_M5, 0, 150)
+    if rates is None or len(rates) < 60:
+        return None
+    sym_info = mt5.symbol_info(broker_symbol)
+    if not sym_info:
+        return None
+    _, o, h, l, c = unpack_candles(rates)
+    buf = 10 * sym_info.point
+    if htf_poi["bias"] == "BUY":
+        setup = _ct_find_setup(o, h, l, c)
+        if not setup:
+            return None
+        entry, sl = setup["entry"], setup["sl"] - buf
+        risk = entry - sl
+        tp = entry + 2.0 * risk
+    else:
+        mirrored = _ct_find_setup([-x for x in o], [-x for x in l], [-x for x in h], [-x for x in c])
+        if not mirrored:
+            return None
+        entry, sl = -mirrored["entry"], -mirrored["sl"] + buf
+        risk = sl - entry
+        tp = entry - 2.0 * risk
+    if risk <= 0:
+        return None
+    return {
+        "action": htf_poi["bias"],
+        "entry": entry,
+        "sl": sl,
+        "tp": tp,
+        "model": "CT",
+        "rationale": f"ChartTactix SMC: M5 sweep -> MSS -> FVG retrace | CRT:{crt_bias} | SL {round(sl, sym_info.digits)} TP(1:2) {round(tp, sym_info.digits)}"
+    }
+
+
 def evaluate_ltf_smc_entry(mt5, broker_symbol, htf_poi, crt_bias):
     """
     Confirms M15 BOS + FVG with a TIGHT M15 stop loss and a LARGER HTF POI target (min 1:2 RR).
@@ -980,13 +1076,14 @@ def learn_from_live_results(mt5, state):
                 opener = next((o for o in deals if o.position_id == d.position_id and o.entry == mt5.DEAL_ENTRY_IN
                                and str(o.comment).startswith("CRT")), None)
                 if opener:
-                    st = state.setdefault("smc_stats", {}).setdefault(d.symbol, {"wins": 0, "losses": 0})
+                    stat_key = d.symbol + ("|CT" if "CT-SMC" in str(opener.comment) else "")
+                    st = state.setdefault("smc_stats", {}).setdefault(stat_key, {"wins": 0, "losses": 0})
                     if float(d.profit) > 0:
                         st["wins"] += 1
                     else:
                         st["losses"] += 1
                     n = st["wins"] + st["losses"]
-                    log_event("INFO", "LEARN", f"SMC {d.symbol} live result {'WIN' if d.profit > 0 else 'LOSS'} ({round(st['wins']/n*100, 1)}% over {n} live trades)")
+                    log_event("INFO", "LEARN", f"SMC {stat_key} live result {'WIN' if d.profit > 0 else 'LOSS'} ({round(st['wins']/n*100, 1)}% over {n} live trades)")
                 continue
             meta = state["discovered_strategies"].get(f"{pat_id}_{d.symbol}")
             if not meta:
@@ -1227,7 +1324,8 @@ def background_scan_and_trade():
 
                 htf_poi = detect_htf_poi(mt5, broker_symbol, crt_info["bias"])
                 if htf_poi:
-                    smc_setup = evaluate_ltf_smc_entry(mt5, broker_symbol, htf_poi, crt_info["bias"])
+                    smc_setup = (evaluate_chartactix_entry(mt5, broker_symbol, htf_poi, crt_info["bias"])
+                                 or evaluate_ltf_smc_entry(mt5, broker_symbol, htf_poi, crt_info["bias"]))
                     if smc_setup:
                         log_trade_to_console(
                             broker_symbol,
@@ -1238,7 +1336,8 @@ def background_scan_and_trade():
                             smc_setup["rationale"]
                         )
                         q = smc_quality(state, broker_symbol, smc_setup["action"], crt_info["bias"],
-                                        smc_setup["entry"], smc_setup["sl"], smc_setup["tp"])
+                                        smc_setup["entry"], smc_setup["sl"], smc_setup["tp"],
+                                        model=smc_setup.get("model", ""))
                         log_event("INFO", "QUALITY", f"{broker_symbol} SMC setup quality {q}")
                         res = send_headway_mt5_trade(
                             mt5,
@@ -1246,7 +1345,7 @@ def background_scan_and_trade():
                             smc_setup["action"],
                             smc_setup["sl"],
                             smc_setup["tp"],
-                            comment="CRT HTF-LTF SMC",
+                            comment="CRT CT-SMC" if smc_setup.get("model") == "CT" else "CRT HTF-LTF SMC",
                             risk_pct=current_risk_pct(q),
                             quality=q
                         )
