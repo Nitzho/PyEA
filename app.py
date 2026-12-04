@@ -2114,7 +2114,7 @@ def test_all():
         if account_info is not None:
             report["account"] = _plain(account_info)
 
-        symbols_to_check = ["EURUSD", "XAUUSD"]
+        symbols_to_check = [b + SYMBOL_SUFFIX for b in BASE_SYMBOLS if b != "BTCUSD"]  # every traded pair except BTCUSD
         symbol_status = {}
         for sym in symbols_to_check:
             info = mt5.symbol_info(sym)
