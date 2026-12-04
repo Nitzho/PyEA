@@ -12,6 +12,9 @@ from flask import Flask, jsonify, request
 
 app = Flask(__name__)
 
+# MT5 structs come back over RPyC as netrefs/types that json can't encode; fall back to str() instead of a 500.
+app.json.default = lambda o: str(o)
+
 # --- CONFIGURATIONS & SAFETY LOCKS ---
 BASE_SYMBOLS = ["BTCUSD", "XAUUSD", "GBPUSD", "EURUSD", "AUDUSD"]
 SYMBOL_SUFFIX = os.environ.get("SYMBOL_SUFFIX", "")
