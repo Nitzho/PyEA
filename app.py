@@ -591,11 +591,19 @@ def detect_crt_daily_bias(mt5, broker_symbol):
     return h1
 
 
-def detect_htf_poi(mt5, broker_symbol, crt_bias="NEUTRAL"):
+# ChartTactix timeframe pairing: Daily POI -> H1 entry, H4 POI -> M15 entry, H1 POI -> M5 entry.
+CT_TF_PAIRS = [("D1", "H1"), ("H4", "M15"), ("H1", "M5")]
+
+
+def _tf_const(mt5, name):
+    return getattr(mt5, "TIMEFRAME_" + name)
+
+
+def detect_htf_poi(mt5, broker_symbol, crt_bias="NEUTRAL", tf="H1"):
     """
-    Scans H1 candles for an active HTF POI (OB + FVG) and an opposing HTF POI/liquidity target.
+    Scans candles of timeframe `tf` (default H1) for an active HTF POI (OB + FVG) and an opposing POI/liquidity target.
     """
-    h1_rates = mt5.copy_rates_from_pos(broker_symbol, mt5.TIMEFRAME_H1, 0, 48)
+    h1_rates = mt5.copy_rates_from_pos(broker_symbol, _tf_const(mt5, tf), 0, 48)
     if h1_rates is None or len(h1_rates) < 20:
         return None
 
@@ -630,6 +638,7 @@ def detect_htf_poi(mt5, broker_symbol, crt_bias="NEUTRAL"):
                 htf_target = max(above_targets) if above_targets else recent_high
                 if htf_target > current_price:
                     return {
+                        "tf": tf,
                         "bias": "BUY",
                         "poi_low": poi["low"],
                         "poi_high": poi["high"],
@@ -645,6 +654,7 @@ def detect_htf_poi(mt5, broker_symbol, crt_bias="NEUTRAL"):
                 htf_target = min(below_targets) if below_targets else recent_low
                 if htf_target < current_price:
                     return {
+                        "tf": tf,
                         "bias": "SELL",
                         "poi_low": poi["low"],
                         "poi_high": poi["high"],
@@ -748,12 +758,13 @@ def _ct_find_setup(opens, highs, lows, closes, pivot=2, max_age=40):
     return None
 
 
-def evaluate_chartactix_entry(mt5, broker_symbol, htf_poi, crt_bias):
-    """ChartTactix SMC (primary model): H1 point of interest for context, M5 liquidity sweep + structure shift + FVG
-    retracement for the entry, stop beyond the swept swing, target 1:2 RR."""
+def evaluate_chartactix_entry(mt5, broker_symbol, htf_poi, crt_bias, entry_tf="M5"):
+    """ChartTactix SMC (primary model): HTF point of interest for context, then on the paired entry timeframe
+    (D1->H1, H4->M15, H1->M5) liquidity sweep + structure shift + FVG (or BPR) retracement inside the POI,
+    stop beyond the swept swing, target 1:2 RR."""
     if htf_poi["bias"] not in ("BUY", "SELL"):
         return None
-    rates = mt5.copy_rates_from_pos(broker_symbol, mt5.TIMEFRAME_M5, 0, 150)
+    rates = mt5.copy_rates_from_pos(broker_symbol, _tf_const(mt5, entry_tf), 0, 150)
     if rates is None or len(rates) < 60:
         return None
     sym_info = mt5.symbol_info(broker_symbol)
@@ -774,8 +785,6 @@ def evaluate_chartactix_entry(mt5, broker_symbol, htf_poi, crt_bias):
         entry, sl = setup["entry"], setup["sl"] - buf
         risk = entry - sl
         tp = entry + 2.0 * risk
-        if htf_target and htf_target - entry >= 2.0 * risk:
-            tp = htf_target  # aim for the HTF liquidity/POI when it is at least 1:2
     else:
         mirrored = _ct_find_setup([-x for x in o], [-x for x in l], [-x for x in h], [-x for x in c])
         if not mirrored:
@@ -785,8 +794,6 @@ def evaluate_chartactix_entry(mt5, broker_symbol, htf_poi, crt_bias):
         entry, sl = -mirrored["entry"], -mirrored["sl"] + buf
         risk = sl - entry
         tp = entry - 2.0 * risk
-        if htf_target and entry - htf_target >= 2.0 * risk:
-            tp = htf_target
     if risk <= 0:
         return None
     return {
@@ -795,8 +802,30 @@ def evaluate_chartactix_entry(mt5, broker_symbol, htf_poi, crt_bias):
         "sl": sl,
         "tp": tp,
         "model": "CT",
-        "rationale": f"ChartTactix SMC: H1 POI {round(p_lo, sym_info.digits)}-{round(p_hi, sym_info.digits)} -> M5 sweep -> MSS -> FVG retrace | CRT:{crt_bias} | SL {round(sl, sym_info.digits)} TP {round(tp, sym_info.digits)}"
+        "rationale": f"ChartTactix SMC: {htf_poi.get('tf', 'H1')} POI {round(p_lo, sym_info.digits)}-{round(p_hi, sym_info.digits)} -> {entry_tf} sweep -> MSS -> FVG retrace | CRT:{crt_bias} | SL {round(sl, sym_info.digits)} TP {round(tp, sym_info.digits)}"
     }
+
+
+def scan_chartactix(mt5, broker_symbol, crt_bias):
+    """Walk the ChartTactix pairs (D1->H1, H4->M15, H1->M5). Returns (poi, setup, report) for the first pair
+    with an entry, else (first POI found or None, None, report)."""
+    report, first_poi = [], None
+    for poi_tf, entry_tf in CT_TF_PAIRS:
+        row = {"poi_tf": poi_tf, "entry_tf": entry_tf, "poi": None, "entry": None}
+        try:
+            poi = detect_htf_poi(mt5, broker_symbol, crt_bias, tf=poi_tf)
+            row["poi"] = poi
+            if poi:
+                first_poi = first_poi or poi
+                setup = evaluate_chartactix_entry(mt5, broker_symbol, poi, crt_bias, entry_tf=entry_tf)
+                row["entry"] = setup
+                if setup:
+                    report.append(row)
+                    return poi, setup, report
+        except Exception as exc:
+            row["error"] = str(exc)
+        report.append(row)
+    return first_poi, None, report
 
 
 def evaluate_ltf_smc_entry(mt5, broker_symbol, htf_poi, crt_bias):
@@ -1370,10 +1399,9 @@ def background_scan_and_trade():
                 crt_info = detect_crt_daily_bias(mt5, broker_symbol)
                 log_event("INFO", "CRT_BIAS", f"{broker_symbol} CRT bias: {crt_info['bias']}", {"reason": crt_info["reason"]})
 
-                htf_poi = detect_htf_poi(mt5, broker_symbol, crt_info["bias"])
+                htf_poi, smc_setup, _ct_rep = scan_chartactix(mt5, broker_symbol, crt_info["bias"])
                 if htf_poi:
-                    smc_setup = (evaluate_chartactix_entry(mt5, broker_symbol, htf_poi, crt_info["bias"])
-                                 or evaluate_ltf_smc_entry(mt5, broker_symbol, htf_poi, crt_info["bias"]))
+                    smc_setup = smc_setup or evaluate_ltf_smc_entry(mt5, broker_symbol, htf_poi, crt_info["bias"])
                     if smc_setup:
                         log_trade_to_console(
                             broker_symbol,
@@ -1940,12 +1968,13 @@ def test_all():
                     crt = detect_crt_daily_bias(mt5, sym)
                     entry["crt_bias"] = crt["bias"]
                     entry["crt_reason"] = crt.get("reason")
-                    poi = detect_htf_poi(mt5, sym, crt["bias"])
+                    poi, ltf, pairs = scan_chartactix(mt5, sym, crt["bias"])
                     entry["htf_poi"] = poi
-                    entry["ltf_entry"] = (evaluate_chartactix_entry(mt5, sym, poi, crt["bias"]) if poi else None)
+                    entry["ltf_entry"] = ltf
+                    entry["pairs"] = pairs
                     entry["status"] = ("SETUP READY" if entry["ltf_entry"] else
-                                       "price in H1 POI, waiting for M5 sweep->MSS->FVG inside POI" if poi else
-                                       "no H1 POI at current price")
+                                       "price in HTF POI, waiting for LTF sweep->MSS->FVG inside POI" if poi else
+                                       "no D1/H4/H1 POI at current price")
             except Exception as exc:
                 entry["error"] = str(exc)
             strategy[sym] = entry
