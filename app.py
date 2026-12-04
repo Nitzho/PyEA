@@ -308,7 +308,7 @@ def current_risk_pct(quality=None):
     return total_risk_cap_pct(quality)
 
 
-def smc_quality(state, symbol, action, crt_bias, entry, sl, tp, model=""):
+def smc_quality(state, symbol, action, crt_bias, entry, sl, tp, model="", wm=False):
     """0-100 quality of an SMC setup: base 60 + up to 15 for reward:risk beyond 2 + 15 if CRT bias agrees.
     Once the symbol has >= 5 closed live SMC trades the score is averaged with its live win rate (continuous learning)."""
     risk = abs(float(entry) - float(sl)) or 1e-9
@@ -318,6 +318,12 @@ def smc_quality(state, symbol, action, crt_bias, entry, sl, tp, model=""):
     if st and st["wins"] + st["losses"] >= 5:
         live = st["wins"] / (st["wins"] + st["losses"]) * 100.0
         score = 0.5 * score + 0.5 * live
+    if model == "CT":
+        # ChartTactix tiers: no W/M shape -> still trades but capped at the 35% tier; W/M + quality >= 90 -> 40% tier
+        if wm:
+            score = max(score, 70.0) + 10.0 if score < QUALITY_HIGH else score
+        else:
+            score = min(max(score, QUALITY_MIN), QUALITY_HIGH - 0.1)
     return round(score, 1)
 
 
@@ -952,6 +958,7 @@ def evaluate_chartactix_entry(mt5, broker_symbol, htf_poi, crt_bias, entry_tf="M
         "sl": sl,
         "tp": tp,
         "model": "CT",
+        "wm": bool(wm),
         "rationale": (f"ChartTactix {setup.get('kind')}: {htf_poi.get('tf', 'H1')} POI {round(p_lo, sym_info.digits)}-{round(p_hi, sym_info.digits)} "
                       f"-> {entry_tf} | flow:{flow} | shape:{shape} | CRT:{crt_bias} | SL {round(sl, sym_info.digits)} TP(HTF) {round(tp, sym_info.digits)}")
     }
@@ -1569,7 +1576,7 @@ def background_scan_and_trade():
                         )
                         q = smc_quality(state, broker_symbol, smc_setup["action"], crt_info["bias"],
                                         smc_setup["entry"], smc_setup["sl"], smc_setup["tp"],
-                                        model=smc_setup.get("model", ""))
+                                        model=smc_setup.get("model", ""), wm=bool(smc_setup.get("wm")))
                         log_event("INFO", "QUALITY", f"{broker_symbol} SMC setup quality {q}")
                         res = send_headway_mt5_trade(
                             mt5,
@@ -2072,19 +2079,20 @@ def test_all():
         "strategy": None,
     }
 
-    conn = None
+    mt5 = None
     try:
         conn = connect_rpyc_with_retry()
         report["rpyc"] = {"ok": True}
+        try:
+            conn.close()
+        except Exception:
+            pass
 
-        mt5 = conn.root.mt5
-        initialized = mt5.initialize()
-        report["mt5_init"] = {
-            "ok": bool(initialized),
-            "last_error": mt5.last_error() if not initialized else None,
-        }
-
-        if not initialized:
+        try:
+            mt5 = connect_and_login()  # same init + login path the scheduler uses
+            report["mt5_init"] = {"ok": True, "last_error": None}
+        except Exception as exc:
+            report["mt5_init"] = {"ok": False, "last_error": str(exc)}
             return jsonify(report), 200
 
         terminal_info = mt5.terminal_info()
@@ -2140,11 +2148,7 @@ def test_all():
         report["error"] = str(exc)
 
     finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+        close_mt5(mt5)
 
     return jsonify(report), 200
 
