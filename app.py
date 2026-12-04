@@ -698,7 +698,7 @@ def _ct_find_bpr(opens, highs, lows, closes, j, level, last):
             price = closes[-1]
             if lo <= price <= hi:
                 sweep_low = min(lows[j:bm + 2])
-                return {"entry": price, "sl": sweep_low, "fvg_low": lo, "fvg_high": hi, "sweep_low": sweep_low}
+                return {"entry": price, "sl": sweep_low, "fvg_low": lo, "fvg_high": hi, "sweep_low": sweep_low, "j": j, "kind": "BPR"}
     return None
 
 
@@ -747,7 +747,7 @@ def _ct_find_setup(opens, highs, lows, closes, pivot=2, max_age=40):
         if not (fvg_low <= price <= fvg_high):
             continue  # not retraced into the FVG yet
         sweep_low = min(lows[j:k + 1])
-        return {"entry": price, "sl": sweep_low, "fvg_low": fvg_low, "fvg_high": fvg_high, "sweep_low": sweep_low}
+        return {"entry": price, "sl": sweep_low, "fvg_low": fvg_low, "fvg_high": fvg_high, "sweep_low": sweep_low, "j": j, "kind": "SWEEP-MSS-FVG"}
     for j in range(last, max(pivot + 1, last - max_age), -1):
         level, _wick = _ct_sweep_level(lows, closes, swing_lows, j, last)
         if level is None:
@@ -755,6 +755,116 @@ def _ct_find_setup(opens, highs, lows, closes, pivot=2, max_age=40):
         bpr = _ct_find_bpr(opens, highs, lows, closes, j, level, last)
         if bpr:
             return bpr
+    return None
+
+
+# ---- ChartTactix extras: W/M formation, order flow, IRL->ERL bias, SMT models (bullish form; bearish = mirrored) ----
+CT_FLOW_TF = {"D1": "H4", "H4": "H1", "H1": "M15"}  # intermediate timeframe used to read order flow per POI timeframe
+CT_SMT_PAIRS = {"EURUSD": "GBPUSD", "GBPUSD": "EURUSD", "AUDUSD": "EURUSD", "XAUUSD": "XAGUSD", "BTCUSD": "ETHUSD"}
+
+
+def _ct_wm(lows, j, last):
+    """W formation (bullish form): after the sweep at bar j price prints a higher low (second leg of the W)."""
+    base = min(lows[j:min(j + 4, last + 1)])
+    for x in range(j + 3, last):
+        if lows[x] < lows[x - 1] and lows[x] <= lows[x + 1] and lows[x] > base:
+            return True
+    return False
+
+
+def _ct_order_flow(opens, highs, lows, closes, lookback=60):
+    """Order flow from FVG behaviour: price respecting bullish FVGs / disrespecting bearish ones = BULL, and vice versa."""
+    n = len(closes) - 1
+    start = max(1, n - lookback)
+    score = 0
+    for m in range(start, n - 1):
+        if lows[m + 1] > highs[m - 1]:  # bullish FVG
+            lo, hi = highs[m - 1], lows[m + 1]
+            for x in range(m + 2, n):
+                if closes[x] < lo:
+                    score -= 1  # disrespected
+                    break
+                if lows[x] <= hi:
+                    score += 1  # tapped and held
+                    break
+        elif highs[m + 1] < lows[m - 1]:  # bearish FVG
+            hi, lo = lows[m - 1], highs[m + 1]
+            for x in range(m + 2, n):
+                if closes[x] > hi:
+                    score += 1
+                    break
+                if highs[x] >= lo:
+                    score -= 1
+                    break
+    return "BULL" if score >= 2 else ("BEAR" if score <= -2 else "NEUTRAL"), score
+
+
+def detect_irl_erl_bias(mt5, broker_symbol):
+    """Internal -> External range liquidity on D1: after price takes external range liquidity (20-day high/low) and
+    closes back inside, expect a move back into the range (IRL). Otherwise no opinion."""
+    rates = mt5.copy_rates_from_pos(broker_symbol, mt5.TIMEFRAME_D1, 0, 25)
+    if rates is None or len(rates) < 15:
+        return "NEUTRAL"
+    _, o, h, l, c = unpack_candles(rates)
+    ext_hi, ext_lo = max(h[-12:-2]), min(l[-12:-2])
+    # last closed daily candle swept an external level and closed back inside
+    if h[-2] > ext_hi and c[-2] < ext_hi:
+        return "SELL"
+    if l[-2] < ext_lo and c[-2] > ext_lo:
+        return "BUY"
+    return "NEUTRAL"
+
+
+def _ct_smt(a_lows, b_lows, window=24, recent=8):
+    """Bullish SMT divergence: A prints a new low in the recent bars while correlated B does not (arrays exclude forming bar)."""
+    if len(a_lows) < window or len(b_lows) < window:
+        return False
+    a_lows, b_lows = a_lows[-window:], b_lows[-window:]
+    a_new = min(a_lows[-recent:]) < min(a_lows[:-recent])
+    b_new = min(b_lows[-recent:]) < min(b_lows[:-recent])
+    return a_new and not b_new
+
+
+def _ct_find_smt_setup(opens, highs, lows, closes, smt_ok, pivot=2):
+    """SMT models (bullish form). After an SMT divergence low at bar j and a market structure shift:
+    model 3 -> entry in the inverse FVG (a bearish FVG that price closed through),
+    model 4 -> entry in the breaker block (the bearish order block that failed). Returns setup dict or None."""
+    if not smt_ok:
+        return None
+    n = len(closes) - 1
+    last = n - 1
+    if n < 40:
+        return None
+    avg_body = sum(abs(closes[i] - opens[i]) for i in range(last - 20, last + 1)) / 21.0
+    if avg_body <= 0:
+        return None
+    window = range(last - 24, last - 1)
+    j = min(window, key=lambda i: lows[i])
+    swing_highs = [i for i in range(pivot, j - 1) if all(highs[i] > highs[i - q] and highs[i] >= highs[i + q] for q in range(1, pivot + 1))]
+    if not swing_highs:
+        return None
+    break_level = highs[swing_highs[-1]]
+    k = next((x for x in range(j + 1, last + 1) if closes[x] > break_level and (closes[x] - opens[x]) >= 1.2 * avg_body), None)
+    if k is None:
+        return None
+    price = closes[-1]
+    sl = min(lows[j:k + 1])
+    if any(closes[x] < sl for x in range(j, last + 1)):
+        return None
+    # model 3: inverse FVG
+    for m in range(k, max(pivot, j - 30), -1):
+        if m + 1 <= last and highs[m + 1] < lows[m - 1]:  # bearish FVG [highs[m+1], lows[m-1]]
+            lo, hi = highs[m + 1], lows[m - 1]
+            if any(closes[x] > hi for x in range(m + 2, k + 1)) and lo <= price <= hi \
+                    and not any(closes[x] < lo for x in range(k + 1, last + 1)):
+                return {"entry": price, "sl": sl, "fvg_low": lo, "fvg_high": hi, "sweep_low": sl, "j": j, "kind": "SMT-MSS-IFVG"}
+    # model 4: breaker block = last up-candle before the move down into j, now closed above
+    b = next((x for x in range(j, max(pivot, j - 12), -1) if closes[x] > opens[x]), None)
+    if b is not None:
+        lo, hi = opens[b], closes[b]
+        if any(closes[x] > highs[b] for x in range(j + 1, k + 1)) and lo <= price <= hi \
+                and not any(closes[x] < lo for x in range(k + 1, last + 1)):
+            return {"entry": price, "sl": sl, "fvg_low": lo, "fvg_high": hi, "sweep_low": sl, "j": j, "kind": "SMT-MSS-BREAKER"}
     return None
 
 
@@ -775,34 +885,75 @@ def evaluate_chartactix_entry(mt5, broker_symbol, htf_poi, crt_bias, entry_tf="M
     p_lo, p_hi = htf_poi["poi_low"], htf_poi["poi_high"]
     tol = max(p_hi - p_lo, 0) * 0.25
     htf_target = htf_poi.get("htf_target")
+
+    # SMT divergence vs the correlated symbol (feeds SMT models 3 & 4)
+    smt_bull = smt_bear = False
+    base = broker_symbol[:-len(SYMBOL_SUFFIX)] if SYMBOL_SUFFIX and broker_symbol.endswith(SYMBOL_SUFFIX) else broker_symbol
+    peer = CT_SMT_PAIRS.get(base)
+    if peer:
+        try:
+            peer_sym = peer + SYMBOL_SUFFIX
+            if mt5.symbol_select(peer_sym, True):
+                prates = mt5.copy_rates_from_pos(peer_sym, _tf_const(mt5, entry_tf), 0, 150)
+                if prates is not None and len(prates) >= 40:
+                    _, _, ph, pl, _ = unpack_candles(prates)
+                    smt_bull = _ct_smt(l[:-1], pl[:-1])
+                    smt_bear = _ct_smt([-x for x in h[:-1]], [-x for x in ph[:-1]])
+        except Exception:
+            pass
+
+    # order flow on the intermediate timeframe must not oppose the trade
+    flow, flow_score = "NEUTRAL", 0
+    try:
+        frates = mt5.copy_rates_from_pos(broker_symbol, _tf_const(mt5, CT_FLOW_TF.get(htf_poi.get("tf", "H1"), "M15")), 0, 120)
+        if frates is not None and len(frates) > 40:
+            _, fo, fh, fl, fc = unpack_candles(frates)
+            flow, flow_score = _ct_order_flow(fo, fh, fl, fc)
+    except Exception:
+        pass
+    if (htf_poi["bias"] == "BUY" and flow == "BEAR") or (htf_poi["bias"] == "SELL" and flow == "BULL"):
+        return None
+
     if htf_poi["bias"] == "BUY":
-        setup = _ct_find_setup(o, h, l, c)
+        setup = _ct_find_setup(o, h, l, c) or _ct_find_smt_setup(o, h, l, c, smt_bull)
         if not setup:
             return None
-        # HTF POI -> LTF POI: the M5 sweep must happen in/at the H1 POI and the M5 FVG must sit inside it
+        # HTF POI -> LTF POI: the sweep must happen in/at the HTF POI and the entry zone must sit inside it
         if not (setup["sweep_low"] <= p_hi + tol and setup["fvg_high"] >= p_lo - tol):
             return None
+        wm = _ct_wm(l, setup["j"], len(c) - 2)
         entry, sl = setup["entry"], setup["sl"] - buf
         risk = entry - sl
+        if risk <= 0:
+            return None
         tp = entry + 2.0 * risk
+        if htf_target and htf_target - entry >= 2.0 * risk:
+            tp = htf_target  # target the HTF POI's take-profit (opposing POI / liquidity)
     else:
-        mirrored = _ct_find_setup([-x for x in o], [-x for x in l], [-x for x in h], [-x for x in c])
+        mo, mh, ml, mc = [-x for x in o], [-x for x in l], [-x for x in h], [-x for x in c]
+        mirrored = _ct_find_setup(mo, mh, ml, mc) or _ct_find_smt_setup(mo, mh, ml, mc, smt_bear)
         if not mirrored:
             return None
         if not (-mirrored["sweep_low"] >= p_lo - tol and -mirrored["fvg_high"] <= p_hi + tol):
             return None
+        setup = mirrored
+        wm = _ct_wm(ml, mirrored["j"], len(c) - 2)  # M formation = mirrored W
         entry, sl = -mirrored["entry"], -mirrored["sl"] + buf
         risk = sl - entry
+        if risk <= 0:
+            return None
         tp = entry - 2.0 * risk
-    if risk <= 0:
-        return None
+        if htf_target and entry - htf_target >= 2.0 * risk:
+            tp = htf_target
+    shape = ("W" if htf_poi["bias"] == "BUY" else "M") if wm else "-"
     return {
         "action": htf_poi["bias"],
         "entry": entry,
         "sl": sl,
         "tp": tp,
         "model": "CT",
-        "rationale": f"ChartTactix SMC: {htf_poi.get('tf', 'H1')} POI {round(p_lo, sym_info.digits)}-{round(p_hi, sym_info.digits)} -> {entry_tf} sweep -> MSS -> FVG retrace | CRT:{crt_bias} | SL {round(sl, sym_info.digits)} TP {round(tp, sym_info.digits)}"
+        "rationale": (f"ChartTactix {setup.get('kind')}: {htf_poi.get('tf', 'H1')} POI {round(p_lo, sym_info.digits)}-{round(p_hi, sym_info.digits)} "
+                      f"-> {entry_tf} | flow:{flow} | shape:{shape} | CRT:{crt_bias} | SL {round(sl, sym_info.digits)} TP(HTF) {round(tp, sym_info.digits)}")
     }
 
 
@@ -810,6 +961,11 @@ def scan_chartactix(mt5, broker_symbol, crt_bias):
     """Walk the ChartTactix pairs (D1->H1, H4->M15, H1->M5). Returns (poi, setup, report) for the first pair
     with an entry, else (first POI found or None, None, report)."""
     report, first_poi = [], None
+    if crt_bias == "NEUTRAL":
+        try:
+            crt_bias = detect_irl_erl_bias(mt5, broker_symbol)
+        except Exception:
+            pass
     for poi_tf, entry_tf in CT_TF_PAIRS:
         row = {"poi_tf": poi_tf, "entry_tf": entry_tf, "poi": None, "entry": None}
         try:
