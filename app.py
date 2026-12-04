@@ -15,6 +15,14 @@ app = Flask(__name__)
 # MT5 structs come back over RPyC as netrefs/types that json can't encode; fall back to str() instead of a 500.
 app.json.default = lambda o: str(o)
 
+
+def _plain(obj):
+    """Copy an MT5 namedtuple (RPyC netref) into a plain dict *before* the connection is closed."""
+    if obj is None:
+        return None
+    d = obj._asdict()
+    return {str(k): (v if isinstance(v, (int, float, str, bool, type(None))) else str(v)) for k, v in dict(d).items()}
+
 # --- CONFIGURATIONS & SAFETY LOCKS ---
 BASE_SYMBOLS = ["BTCUSD", "XAUUSD", "GBPUSD", "EURUSD", "AUDUSD"]
 SYMBOL_SUFFIX = os.environ.get("SYMBOL_SUFFIX", "")
@@ -1987,8 +1995,8 @@ def test_mt5_ipc():
         mt5 = get_mt5()
         init_ok = mt5.initialize(timeout=30000)
         err = mt5.last_error()
-        term = mt5.terminal_info()._asdict() if init_ok and mt5.terminal_info() else None
-        acc = mt5.account_info()._asdict() if init_ok and mt5.account_info() else None
+        term = _plain(mt5.terminal_info()) if init_ok and mt5.terminal_info() else None
+        acc = _plain(mt5.account_info()) if init_ok and mt5.account_info() else None
         return jsonify({
             "init_ok": init_ok,
             "last_error": err,
@@ -2022,7 +2030,7 @@ def test_mt5_diag():
         out["init_with_path"] = ok_path
         out["err_after_path"] = mt5.last_error()
         if ok_path and mt5.terminal_info():
-            out["terminal_info"] = mt5.terminal_info()._asdict()
+            out["terminal_info"] = _plain(mt5.terminal_info())
     except Exception as e:
         out["error"] = str(e)
         out["trace"] = traceback.format_exc()
@@ -2100,11 +2108,11 @@ def test_all():
 
         terminal_info = mt5.terminal_info()
         if terminal_info is not None:
-            report["terminal"] = terminal_info._asdict()
+            report["terminal"] = _plain(terminal_info)
 
         account_info = mt5.account_info()
         if account_info is not None:
-            report["account"] = account_info._asdict()
+            report["account"] = _plain(account_info)
 
         symbols_to_check = ["EURUSD", "XAUUSD"]
         symbol_status = {}
