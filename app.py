@@ -655,6 +655,43 @@ def detect_htf_poi(mt5, broker_symbol, crt_bias="NEUTRAL"):
     return None
 
 
+def _ct_sweep_level(lows, closes, swing_lows, j, last):
+    """Liquidity sweep at bar j: wick sweep (low below swing low, close back above) or out-and-in
+    (close below, next bar closes back above). Returns (level, is_wick) or (None, False)."""
+    for s_idx in reversed([i for i in swing_lows if i < j - 1]):
+        lv = lows[s_idx]
+        if min(lows[s_idx + 1:j], default=lv + 1) < lv:
+            continue  # that low was already taken out before bar j
+        if lows[j] < lv and closes[j] >= lv:
+            return lv, True
+        if closes[j] < lv and j + 1 <= last and closes[j + 1] > lv:
+            return lv, False
+    return None, False
+
+
+def _ct_find_bpr(opens, highs, lows, closes, j, level, last):
+    """ChartTactix model 2: sweep -> opposing (bearish) FVG disrespected -> new bullish FVG -> overlap = Balanced Price Range.
+    Returns the entry dict when price has retraced into the BPR, else None."""
+    bull = [(m, highs[m - 1], lows[m + 1]) for m in range(j + 1, last) if lows[m + 1] > highs[m - 1]]
+    bear = [(m, highs[m + 1], lows[m - 1]) for m in range(max(1, j - 30), last) if lows[m - 1] > highs[m + 1]]
+    for bm, fl, fh in reversed(bull):
+        for am, bl, bh in reversed(bear):
+            if am >= bm:
+                continue
+            if not any(closes[x] > bh for x in range(am + 2, bm + 2) if x <= last):
+                continue  # opposing FVG not disrespected by a close through it
+            lo, hi = max(fl, bl), min(fh, bh)
+            if lo >= hi:
+                continue
+            if any(closes[x] < level for x in range(j, last + 1)) or any(closes[x] < lo for x in range(bm + 2, last + 1)):
+                continue
+            price = closes[-1]
+            if lo <= price <= hi:
+                sweep_low = min(lows[j:bm + 2])
+                return {"entry": price, "sl": sweep_low, "fvg_low": lo, "fvg_high": hi, "sweep_low": sweep_low}
+    return None
+
+
 def _ct_find_setup(opens, highs, lows, closes, pivot=2, max_age=40):
     """ChartTactix entry model, bullish form: Liquidity Sweep -> Market Structure Shift -> Fair Value Gap -> retracement.
     Arrays are oldest->newest; the last element is the still-forming bar and is used only as the current price.
@@ -672,15 +709,7 @@ def _ct_find_setup(opens, highs, lows, closes, pivot=2, max_age=40):
     swing_highs = [i for i in range(pivot, last - pivot + 1)
                    if all(highs[i] > highs[i - k] and highs[i] >= highs[i + k] for k in range(1, pivot + 1))]
     for j in range(last, max(pivot + 1, last - max_age), -1):
-        # sweep bar j takes out an earlier swing low: wick sweep (close back above) or out-and-in candle (next bar closes back above)
-        level = None
-        for s_idx in reversed([i for i in swing_lows if i < j - 1]):
-            lv = lows[s_idx]
-            if min(lows[s_idx + 1:j], default=lv + 1) < lv:
-                continue  # that low was already taken out before bar j
-            if (lows[j] < lv and closes[j] >= lv) or (closes[j] < lv and j + 1 <= last and closes[j + 1] > lv):
-                level = lv
-                break
+        level, _wick = _ct_sweep_level(lows, closes, swing_lows, j, last)
         if level is None:
             continue
         # structure to break: the most recent swing high before the sweep
@@ -709,6 +738,13 @@ def _ct_find_setup(opens, highs, lows, closes, pivot=2, max_age=40):
             continue  # not retraced into the FVG yet
         sweep_low = min(lows[j:k + 1])
         return {"entry": price, "sl": sweep_low, "fvg_low": fvg_low, "fvg_high": fvg_high, "sweep_low": sweep_low}
+    for j in range(last, max(pivot + 1, last - max_age), -1):
+        level, _wick = _ct_sweep_level(lows, closes, swing_lows, j, last)
+        if level is None:
+            continue
+        bpr = _ct_find_bpr(opens, highs, lows, closes, j, level, last)
+        if bpr:
+            return bpr
     return None
 
 
@@ -725,20 +761,32 @@ def evaluate_chartactix_entry(mt5, broker_symbol, htf_poi, crt_bias):
         return None
     _, o, h, l, c = unpack_candles(rates)
     buf = 10 * sym_info.point
+    p_lo, p_hi = htf_poi["poi_low"], htf_poi["poi_high"]
+    tol = max(p_hi - p_lo, 0) * 0.25
+    htf_target = htf_poi.get("htf_target")
     if htf_poi["bias"] == "BUY":
         setup = _ct_find_setup(o, h, l, c)
         if not setup:
             return None
+        # HTF POI -> LTF POI: the M5 sweep must happen in/at the H1 POI and the M5 FVG must sit inside it
+        if not (setup["sweep_low"] <= p_hi + tol and setup["fvg_high"] >= p_lo - tol):
+            return None
         entry, sl = setup["entry"], setup["sl"] - buf
         risk = entry - sl
         tp = entry + 2.0 * risk
+        if htf_target and htf_target - entry >= 2.0 * risk:
+            tp = htf_target  # aim for the HTF liquidity/POI when it is at least 1:2
     else:
         mirrored = _ct_find_setup([-x for x in o], [-x for x in l], [-x for x in h], [-x for x in c])
         if not mirrored:
             return None
+        if not (-mirrored["sweep_low"] >= p_lo - tol and -mirrored["fvg_high"] <= p_hi + tol):
+            return None
         entry, sl = -mirrored["entry"], -mirrored["sl"] + buf
         risk = sl - entry
         tp = entry - 2.0 * risk
+        if htf_target and entry - htf_target >= 2.0 * risk:
+            tp = htf_target
     if risk <= 0:
         return None
     return {
@@ -747,7 +795,7 @@ def evaluate_chartactix_entry(mt5, broker_symbol, htf_poi, crt_bias):
         "sl": sl,
         "tp": tp,
         "model": "CT",
-        "rationale": f"ChartTactix SMC: M5 sweep -> MSS -> FVG retrace | CRT:{crt_bias} | SL {round(sl, sym_info.digits)} TP(1:2) {round(tp, sym_info.digits)}"
+        "rationale": f"ChartTactix SMC: H1 POI {round(p_lo, sym_info.digits)}-{round(p_hi, sym_info.digits)} -> M5 sweep -> MSS -> FVG retrace | CRT:{crt_bias} | SL {round(sl, sym_info.digits)} TP {round(tp, sym_info.digits)}"
     }
 
 
@@ -1672,20 +1720,41 @@ def debug_mt5():
     return jsonify(info), 200
 
 
-@app.route("/debug/screen.png", methods=["GET"])
-def debug_screen():
-    """Screenshot of the virtual display, to spot dialogs blocking the terminal."""
-    if not is_authorized():
-        return jsonify({"error": "Unauthorized"}), 401
+def _grab_screen_png():
+    """PNG bytes of the virtual display (:99). Tries Pillow, then ImageMagick `import`."""
+    import io
+    import subprocess
+    display = os.environ.get("DISPLAY", ":99")
+    errors = []
     try:
-        import io
         from PIL import ImageGrab
-        img = ImageGrab.grab(xdisplay=os.environ.get("DISPLAY", ":99"))
+        img = ImageGrab.grab(xdisplay=display)
         buf = io.BytesIO()
         img.save(buf, "PNG")
-        return app.response_class(buf.getvalue(), mimetype="image/png")
+        return buf.getvalue(), errors
     except Exception as e:
-        return jsonify({"error": str(e)}), 500
+        errors.append(f"pillow: {e}")
+    try:
+        out = subprocess.run(["import", "-display", display, "-window", "root", "png:-"],
+                             capture_output=True, timeout=15)
+        if out.returncode == 0 and out.stdout:
+            return out.stdout, errors
+        errors.append(f"import: {out.stderr.decode(errors='ignore')[:200]}")
+    except Exception as e:
+        errors.append(f"import: {e}")
+    return None, errors
+
+
+@app.route("/screenshot", methods=["GET"])
+@app.route("/debug/screen.png", methods=["GET"])
+def debug_screen():
+    """Screenshot of the virtual display (MT5 terminal). Open: /screenshot?key=API_SECRET"""
+    if not is_authorized():
+        return jsonify({"error": "Unauthorized"}), 401
+    data, errors = _grab_screen_png()
+    if data is None:
+        return jsonify({"error": "screenshot failed", "display": os.environ.get("DISPLAY", ":99"), "details": errors}), 500
+    return app.response_class(data, mimetype="image/png", headers={"Cache-Control": "no-store"})
 
 
 @app.route("/test-rpyc", methods=["GET"])
@@ -1816,6 +1885,7 @@ def test_all():
         "account": None,
         "symbols": None,
         "trade_readiness": {"ok": False},
+        "strategy": None,
     }
 
     conn = None
@@ -1858,6 +1928,28 @@ def test_all():
             and getattr(account_info, "trade_allowed", False)
         )
         report["trade_readiness"] = {"ok": trade_allowed}
+
+        strategy = {}
+        for sym in symbols_to_check:
+            entry = {}
+            try:
+                if mt5.symbol_info(sym) is None:
+                    entry["error"] = "symbol not found"
+                else:
+                    mt5.symbol_select(sym, True)
+                    crt = detect_crt_daily_bias(mt5, sym)
+                    entry["crt_bias"] = crt["bias"]
+                    entry["crt_reason"] = crt.get("reason")
+                    poi = detect_htf_poi(mt5, sym, crt["bias"])
+                    entry["htf_poi"] = poi
+                    entry["ltf_entry"] = (evaluate_chartactix_entry(mt5, sym, poi, crt["bias"]) if poi else None)
+                    entry["status"] = ("SETUP READY" if entry["ltf_entry"] else
+                                       "price in H1 POI, waiting for M5 sweep->MSS->FVG inside POI" if poi else
+                                       "no H1 POI at current price")
+            except Exception as exc:
+                entry["error"] = str(exc)
+            strategy[sym] = entry
+        report["strategy"] = strategy
 
     except Exception as exc:
         report["error"] = str(exc)

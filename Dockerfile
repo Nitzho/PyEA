@@ -18,6 +18,7 @@ RUN dpkg --add-architecture i386 && \
         unzip \
         xvfb \
         x11-utils \
+        imagemagick \
         python3 \
         python3-pip && \
     mkdir -pm755 /etc/apt/keyrings
