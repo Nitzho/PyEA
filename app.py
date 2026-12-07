@@ -358,7 +358,67 @@ def _loss_per_lot(sym_info, entry, sl, mt5=None, order_type=None):
     return lpl
 
 
-MAX_RISK_PER_TRADE_PCT = 2.0  # hard cap: risk per trade <= 2% of equity, all symbols
+NORMAL_MAX_RISK_PCT = _env_float("NORMAL_MAX_RISK_PCT", 10)      # per-trade ceiling in NORMAL mode (dynamic 1-10%)
+NORMAL_MIN_RISK_PCT = _env_float("NORMAL_MIN_RISK_PCT", 1)
+WEEKLY_WIN_RATE_TARGET = _env_float("WEEKLY_WIN_RATE_TARGET", 80)  # % of closed trades in the last 7 days that must win
+WEEKLY_MIN_TRADES = int(_env_float("WEEKLY_MIN_TRADES", 10))       # sample needed before high-risk can unlock
+_weekly_cache = {"t": 0.0, "v": None}
+
+
+def weekly_performance(mt5, max_age=300):
+    """Closed-trade stats of this EA over the last 7 days (cached 5 min)."""
+    if _weekly_cache["v"] is not None and time_module.time() - _weekly_cache["t"] < max_age:
+        return _weekly_cache["v"]
+    now = datetime.now(timezone.utc)
+    wins = losses = 0
+    gross_win = gross_loss = 0.0
+    try:
+        deals = mt5.history_deals_get(int((now - timedelta(days=7)).timestamp()), int((now + timedelta(days=1)).timestamp())) or []
+        for d in deals:
+            if d.magic != MAGIC_NUMBER or d.entry != mt5.DEAL_ENTRY_OUT:
+                continue
+            p = float(d.profit) + float(getattr(d, "commission", 0) or 0) + float(getattr(d, "swap", 0) or 0)
+            if p > 0:
+                wins += 1
+                gross_win += p
+            else:
+                losses += 1
+                gross_loss += -p
+    except Exception as e:
+        log_event("WARN", "RISK_MODE", f"Could not read weekly deal history: {e}")
+    n = wins + losses
+    win_rate = round(wins / n * 100.0, 1) if n else 0.0
+    net = round(gross_win - gross_loss, 2)
+    high = n >= WEEKLY_MIN_TRADES and win_rate >= WEEKLY_WIN_RATE_TARGET and net > 0
+    perf = {
+        "mode": "HIGH" if high else "NORMAL",
+        "trades_7d": n, "wins": wins, "losses": losses, "win_rate_pct": win_rate,
+        "net_profit_7d": net,
+        "profit_factor": round(gross_win / gross_loss, 2) if gross_loss > 0 else None,
+        "rule": f"HIGH risk (35/40% tiers) unlocks when last-7-day win rate >= {WEEKLY_WIN_RATE_TARGET}% over >= {WEEKLY_MIN_TRADES} closed trades with net profit > 0; otherwise NORMAL (dynamic 1-{NORMAL_MAX_RISK_PCT}% per trade).",
+    }
+    if _weekly_cache["v"] is not None and _weekly_cache["v"]["mode"] != perf["mode"]:
+        log_event("WARN", "RISK_MODE", f"Risk mode changed {_weekly_cache['v']['mode']} -> {perf['mode']}", perf)
+    _weekly_cache.update(t=time_module.time(), v=perf)
+    return perf
+
+
+def dynamic_risk_pct(mt5, broker_symbol, quality=None):
+    """NORMAL-mode risk per trade, 1-10% of equity. Higher setup quality and a cleaner, more trending market (M15
+    efficiency ratio) raise it; choppy/spiky markets lower it."""
+    q = DEFAULT_QUALITY if quality is None else float(quality)
+    base = 2.0 + (min(max(q, 70.0), 100.0) - 70.0) / 30.0 * 6.0  # 2% .. 8%
+    er = 0.5
+    try:
+        rates = mt5.copy_rates_from_pos(broker_symbol, mt5.TIMEFRAME_M15, 0, 22)
+        if rates is not None and len(rates) >= 15:
+            closes = [float(r[4]) for r in rates][:-1]
+            path = sum(abs(closes[i] - closes[i - 1]) for i in range(1, len(closes)))
+            er = abs(closes[-1] - closes[0]) / path if path > 0 else 0.0
+    except Exception:
+        pass
+    risk = base * (0.75 + 0.5 * er)  # trending (er~1) x1.25, choppy (er~0) x0.75
+    return round(min(NORMAL_MAX_RISK_PCT, max(NORMAL_MIN_RISK_PCT, risk)), 2)
 MIN_SL_POINTS = {"XAUUSD": 300, "BTCUSD": 15000, "EURUSD": 50, "GBPUSD": 50, "AUDUSD": 50}
 
 
@@ -399,13 +459,12 @@ def calc_volume_for_risk(mt5, sym_info, order_type, price, sl, risk_pct):
     vmin = float(sym_info.volume_min)
     vmax = float(sym_info.volume_max)
     step = float(sym_info.volume_step) or vmin
-    risk_pct = min(float(risk_pct), MAX_RISK_PER_TRADE_PCT)
-    max_risk = equity * risk_pct / 100.0  # hard cap: never more than 2% of equity per trade
+    max_risk = equity * risk_pct / 100.0  # risk budget for this trade (mode-dependent, set by the caller)
     # always round DOWN to the volume step; never clamp up to the minimum lot
     vol = min(vmax, math.floor(max_risk / lpl / step + 1e-9) * step)
     if vol < vmin - 1e-12:
         return None, (f"calculated lot {round(max_risk / lpl, 4)} is below minimum {vmin} "
-                      f"(min lot would risk {round(vmin * lpl / equity * 100, 2)}% of equity, cap {risk_pct}%)")
+                      f"(min lot would risk {round(vmin * lpl / equity * 100, 2)}% of equity, budget {risk_pct}%)")
     margin = mt5.order_calc_margin(order_type, sym_info.name, vol, price)
     free = float(acct.margin_free)
     while margin is not None and margin > free * 0.95:
@@ -415,7 +474,7 @@ def calc_volume_for_risk(mt5, sym_info, order_type, price, sl, risk_pct):
         margin = mt5.order_calc_margin(order_type, sym_info.name, vol, price)
     vol = round(vol, 8)
     if vol * lpl > max_risk * 1.0001:
-        return None, "sized volume would exceed the 2% risk cap"
+        return None, "sized volume would exceed the risk budget"
     return vol, {
         "equity": equity,
         "risk_pct_target": risk_pct,
@@ -460,13 +519,17 @@ def send_headway_mt5_trade(mt5, broker_symbol, action, sl, tp, comment="Railway 
             return {"success": False, "error": f"stop too tight: {sl_reason}"}
         volume = float(sym_info.volume_min)
         sizing = None
-        # every trade is sized to risk at most 2% of equity; callers without a risk target get the 2% cap too
-        risk_pct = MAX_RISK_PER_TRADE_PCT if risk_pct is None else min(float(risk_pct), MAX_RISK_PER_TRADE_PCT)
+        perf = weekly_performance(mt5)
+        if perf["mode"] == "HIGH" and risk_pct is not None:
+            risk_pct = float(risk_pct)  # earned high-risk tier (35/40%) from the caller
+        else:
+            # NORMAL mode: place the trade once a setup is seen, risk 1-10% of equity depending on market movement
+            risk_pct = dynamic_risk_pct(mt5, broker_symbol, quality)
         if risk_pct is not None:
             acct = mt5.account_info()
             equity = float(acct.equity) if acct else 0.0
             remaining = total_risk_cap_pct(quality) - open_risk_pct(mt5, equity)
-            risk_pct = min(float(risk_pct), remaining, MAX_RISK_PER_TRADE_PCT)
+            risk_pct = min(float(risk_pct), remaining)
             if total_risk_cap_pct(quality) <= 0:
                 log_event("INFO", "QUALITY", f"{broker_symbol} trade skipped: quality {quality} below {QUALITY_MIN}")
                 return {"success": False, "error": "quality below minimum"}
@@ -481,7 +544,7 @@ def send_headway_mt5_trade(mt5, broker_symbol, action, sl, tp, comment="Railway 
                 log_event("WARN", "RISK_CAP", f"{broker_symbol} trade skipped: open risk {sizing['open_risk_pct']}% + new {sizing['risk_pct_actual']}% exceeds cap {total_risk_cap_pct(quality)}%")
                 return {"success": False, "error": "total open risk cap reached"}
             volume = vol
-            log_event("INFO", "RISK_SIZING", f"{broker_symbol} sized {volume} lots", sizing)
+            log_event("INFO", "RISK_SIZING", f"{broker_symbol} sized {volume} lots ({perf['mode']} mode, {risk_pct}% target)", sizing)
 
         base_request = {
             "action": mt5.TRADE_ACTION_DEAL,
@@ -1710,6 +1773,21 @@ def status():
         "promoted_strategies_live": promoted_count,
         "open_shadow_predictions": sum(1 for p in state["shadow_predictions"] if p["status"] == "OPEN")
     }), 200
+
+
+@app.route("/risk-mode", methods=["GET"])
+def risk_mode_route():
+    if not is_authorized():
+        return jsonify({"error": "Unauthorized"}), 401
+    mt5 = None
+    try:
+        mt5 = connect_and_login()
+        _weekly_cache["v"] = None
+        return jsonify(weekly_performance(mt5)), 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+    finally:
+        close_mt5(mt5)
 
 
 @app.route("/account", methods=["GET"])
