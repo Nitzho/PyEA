@@ -38,7 +38,7 @@ def _env_float(name, default):
 
 
 TRADE_START = time(int(_env_float("TRADE_START_HOUR", 6)), 0)
-TRADE_END = time(int(_env_float("TRADE_END_HOUR", 22)), 0)
+TRADE_END = time(int(_env_float("TRADE_END_HOUR", 18)), 0)
 def _env_first(names, default):
     """First Railway variable in `names` that is set (lets new names replace old ones without breaking them)."""
     for n in names:
@@ -78,7 +78,7 @@ MIN_STRATEGY_WIN_RATE = _env_float("MIN_STRATEGY_WIN_RATE", 90)
 # >= MIN (but < HIGH) -> up to PEAK_RISK_MIN_PCT (35), below MIN -> no trade.
 QUALITY_HIGH = _env_float("QUALITY_HIGH", 90)
 QUALITY_MIN = _env_float("QUALITY_MIN", 70)
-# TEMPORARY live test: set TEST_ALL_HOURS=1 to trade 24/7 (incl. weekends). Remove the variable to restore the 06-22 UTC Mon-Fri window.
+# TEMPORARY live test: set TEST_ALL_HOURS=1 to trade 24/7 (incl. weekends). Remove the variable to restore the 06-18 UTC Mon-Fri window.
 TEST_ALL_HOURS = os.environ.get("TEST_ALL_HOURS", "").strip().lower() in ("1", "true", "yes")
 
 # Login details come only from Railway variables. No defaults live in the code.
