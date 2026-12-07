@@ -1,3 +1,4 @@
+import math
 import os
 import json
 import rpyc
@@ -338,13 +339,40 @@ def smc_quality(state, symbol, action, crt_bias, entry, sl, tp, model="", wm=Fal
     return round(score, 1)
 
 
-def _loss_per_lot(sym_info, entry, sl):
-    """Account-currency loss for 1 lot if price moves from entry to sl."""
-    tick_size = float(getattr(sym_info, "trade_tick_size", 0) or getattr(sym_info, "point", 0) or 0)
+def _loss_per_lot(sym_info, entry, sl, mt5=None, order_type=None):
+    """Account-currency loss for 1 lot if price moves from entry to sl.
+    Uses the live trade_tick_value/trade_tick_size from symbol_info; when mt5 is given it is cross-checked against
+    order_calc_profit and the LARGER (more conservative) figure wins, so contract multipliers can't under-size risk."""
+    tick_size = float(getattr(sym_info, "trade_tick_size", 0) or 0)
     tick_value = float(getattr(sym_info, "trade_tick_value_loss", 0) or getattr(sym_info, "trade_tick_value", 0) or 0)
     if tick_size <= 0 or tick_value <= 0:
         return 0.0
-    return abs(float(entry) - float(sl)) / tick_size * tick_value
+    lpl = abs(float(entry) - float(sl)) / tick_size * tick_value
+    if mt5 is not None and order_type is not None:
+        try:
+            pnl = mt5.order_calc_profit(order_type, sym_info.name, 1.0, float(entry), float(sl))
+            if pnl is not None and abs(float(pnl)) > lpl:
+                lpl = abs(float(pnl))
+        except Exception:
+            pass
+    return lpl
+
+
+MAX_RISK_PER_TRADE_PCT = 2.0  # hard cap: risk per trade <= 2% of equity, all symbols
+MIN_SL_POINTS = {"XAUUSD": 300, "BTCUSD": 15000, "EURUSD": 50, "GBPUSD": 50, "AUDUSD": 50}
+
+
+def min_sl_check(sym_info, broker_symbol, price, sl):
+    """(ok, reason): reject stops tighter than the per-symbol minimum distance (in points)."""
+    base = broker_symbol[:-len(SYMBOL_SUFFIX)] if SYMBOL_SUFFIX and broker_symbol.endswith(SYMBOL_SUFFIX) else broker_symbol
+    need = MIN_SL_POINTS.get(base.upper())
+    point = float(getattr(sym_info, "point", 0) or 0)
+    if need is None or point <= 0:
+        return True, ""
+    have = abs(float(price) - float(sl)) / point
+    if have < need:
+        return False, f"SL distance {round(have)} points is below the {need}-point minimum for {base}"
+    return True, ""
 
 
 def open_risk_pct(mt5, equity):
@@ -365,27 +393,34 @@ def calc_volume_for_risk(mt5, sym_info, order_type, price, sl, risk_pct):
     if not acct or float(acct.equity) <= 0:
         return None, "no account equity"
     equity = float(acct.equity)
-    lpl = _loss_per_lot(sym_info, price, sl)
+    lpl = _loss_per_lot(sym_info, price, sl, mt5, order_type)
     if lpl <= 0:
         return None, "cannot compute loss per lot"
     vmin = float(sym_info.volume_min)
     vmax = float(sym_info.volume_max)
     step = float(sym_info.volume_step) or vmin
-    risk_money = equity * risk_pct / 100.0
-    vol = risk_money / lpl
-    vol = max(vmin, min(vmax, int(vol / step) * step))
-    if vmin * lpl > risk_money * 1.5:
-        return None, f"minimum lot {vmin} risks {round(vmin * lpl / equity * 100, 2)}% of equity, above the {risk_pct}% target"
+    risk_pct = min(float(risk_pct), MAX_RISK_PER_TRADE_PCT)
+    max_risk = equity * risk_pct / 100.0  # hard cap: never more than 2% of equity per trade
+    # always round DOWN to the volume step; never clamp up to the minimum lot
+    vol = min(vmax, math.floor(max_risk / lpl / step + 1e-9) * step)
+    if vol < vmin - 1e-12:
+        return None, (f"calculated lot {round(max_risk / lpl, 4)} is below minimum {vmin} "
+                      f"(min lot would risk {round(vmin * lpl / equity * 100, 2)}% of equity, cap {risk_pct}%)")
     margin = mt5.order_calc_margin(order_type, sym_info.name, vol, price)
     free = float(acct.margin_free)
-    while margin is not None and margin > free * 0.95 and vol > vmin:
-        vol = max(vmin, int((vol * 0.9) / step) * step)
+    while margin is not None and margin > free * 0.95:
+        vol = math.floor((vol - step) / step + 1e-9) * step
+        if vol < vmin - 1e-12:
+            return None, "not enough free margin for the minimum lot"
         margin = mt5.order_calc_margin(order_type, sym_info.name, vol, price)
     vol = round(vol, 8)
+    if vol * lpl > max_risk * 1.0001:
+        return None, "sized volume would exceed the 2% risk cap"
     return vol, {
         "equity": equity,
         "risk_pct_target": risk_pct,
         "risk_pct_actual": round(vol * lpl / equity * 100.0, 2),
+        "loss_per_lot": round(lpl, 4),
         "volume": vol,
         "margin": margin,
         "open_risk_pct": round(open_risk_pct(mt5, equity), 2),
@@ -419,13 +454,19 @@ def send_headway_mt5_trade(mt5, broker_symbol, action, sl, tp, comment="Railway 
         order_type = mt5.ORDER_TYPE_BUY if is_buy else mt5.ORDER_TYPE_SELL
         price = float(tick.ask) if is_buy else float(tick.bid)
         digits = sym_info.digits
-        volume = max(0.01, float(sym_info.volume_min))
+        ok_sl, sl_reason = min_sl_check(sym_info, broker_symbol, price, sl)
+        if not ok_sl:
+            log_event("WARN", "SL_FILTER", f"{broker_symbol} trade rejected: {sl_reason}")
+            return {"success": False, "error": f"stop too tight: {sl_reason}"}
+        volume = float(sym_info.volume_min)
         sizing = None
+        # every trade is sized to risk at most 2% of equity; callers without a risk target get the 2% cap too
+        risk_pct = MAX_RISK_PER_TRADE_PCT if risk_pct is None else min(float(risk_pct), MAX_RISK_PER_TRADE_PCT)
         if risk_pct is not None:
             acct = mt5.account_info()
             equity = float(acct.equity) if acct else 0.0
             remaining = total_risk_cap_pct(quality) - open_risk_pct(mt5, equity)
-            risk_pct = min(float(risk_pct), remaining)
+            risk_pct = min(float(risk_pct), remaining, MAX_RISK_PER_TRADE_PCT)
             if total_risk_cap_pct(quality) <= 0:
                 log_event("INFO", "QUALITY", f"{broker_symbol} trade skipped: quality {quality} below {QUALITY_MIN}")
                 return {"success": False, "error": "quality below minimum"}
@@ -1081,8 +1122,8 @@ CANDIDATE_PATTERNS = [
 ]
 
 
-def fetch_m5_history_with_fallback(mt5, broker_symbol, bar_counts=(7000, 6000, 3000, 2000)):
-    """Tries fetching M5 history starting at 7000 M30 bars, falling back to 6000, 3000, then 2000."""
+def fetch_m5_history_with_fallback(mt5, broker_symbol, bar_counts=(6000, 3000, 2000)):
+    """Tries fetching M30 history starting at 6000 bars, falling back to 3000, then 2000."""
     for count in bar_counts:
         try:
             rates = mt5.copy_rates_from_pos(broker_symbol, mt5.TIMEFRAME_M30, 0, count)
@@ -1147,7 +1188,7 @@ def check_candidate_pattern_signal(rates, pattern_cfg):
 def run_5min_discovery_and_shadow_test(mt5, state):
     """
     Runs every 5 minutes (shadow tests only; live orders are placed by execute_promoted_strategies):
-    1. Scans M30 candle history (7000 -> 6000 -> 3000 -> 2000 fallback) for 1:10 and 1:50 RR patterns.
+    1. Scans M30 candle history (6000 -> 3000 -> 2000 fallback) for 1:10 and 1:50 RR patterns.
     2. Tracks shadow predictions over 14 days.
     3. Promotes patterns with >= 90% accuracy after >= 14 days (minimum 10 resolved trades).
     """
@@ -1160,7 +1201,7 @@ def run_5min_discovery_and_shadow_test(mt5, state):
         if not mt5.symbol_select(broker_symbol, True):
             continue
 
-        hist_rates, used_bars = fetch_m5_history_with_fallback(mt5, broker_symbol, (7000, 6000, 3000, 2000))
+        hist_rates, used_bars = fetch_m5_history_with_fallback(mt5, broker_symbol, (6000, 3000, 2000))
         tick = mt5.symbol_info_tick(broker_symbol)
         if hist_rates is None or not tick:
             continue
@@ -1469,7 +1510,7 @@ def monitor_active_trades_and_reentries(mt5, state):
 TIMEFRAME_ROLES = [
     ("M5",  "TIMEFRAME_M5",  100, "5-min heartbeat cadence (scan runs every 5 min; no candles read at M5 now)"),
     ("M15", "TIMEFRAME_M15", 30,  "15-min execution: tight LTF SMC entry / stop loss"),
-    ("M30", "TIMEFRAME_M30", 100, "Discovery lab history (7000 bars wanted) + live check of promoted strategies"),
+    ("M30", "TIMEFRAME_M30", 100, "Discovery lab history (6000 bars wanted) + live check of promoted strategies"),
     ("H1",  "TIMEFRAME_H1",  48,  "15-min execution: HTF POI target; trade guardian; fallback bias"),
     ("D1",  "TIMEFRAME_D1",  6,   "Daily CRT bias (C1/C2/C3 candle range model)"),
 ]
