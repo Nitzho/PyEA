@@ -41,8 +41,38 @@ TRADE_START = time(int(_env_float("TRADE_START_HOUR", 6)), 0)
 TRADE_END = time(int(_env_float("TRADE_END_HOUR", 22)), 0)
 PEAK_START = time(int(_env_float("PEAK_START_HOUR", 8)), 0)
 PEAK_END = time(int(_env_float("PEAK_END_HOUR", 18)), 0)
-PEAK_RISK_MIN_PCT = _env_float("PEAK_RISK_MIN_PCT", 35)
-PEAK_RISK_MAX_PCT = _env_float("PEAK_RISK_MAX_PCT", 40)
+def _env_first(names, default):
+    """First Railway variable in `names` that is set (lets new names replace old ones without breaking them)."""
+    for n in names:
+        if os.environ.get(n, "").strip():
+            return _env_float(n, default)
+    return float(default)
+
+
+def _env_limit(name):
+    """Count limit from a variable; empty / 0 / inf / infinity / unlimited / none = no limit (returns None)."""
+    v = os.environ.get(name, "").strip().lower()
+    if v in ("", "0", "inf", "infinity", "unlimited", "none", "no", "off"):
+        return None
+    try:
+        n = int(float(v))
+        return n if n > 0 else None
+    except ValueError:
+        return None
+
+
+# --- Railway variables for risk (all optional; defaults shown) ---
+# MAX_TOTAL_RISK_PCT=35        highest summed risk of ALL open trades (normal setups)
+# MAX_TOTAL_RISK_HIGH_PCT=40   highest summed risk of ALL open trades for setups with quality >= QUALITY_HIGH
+# MIN_RISK_PER_TRADE_PCT=1 / MAX_RISK_PER_TRADE_PCT=2   per-trade risk range in NORMAL mode (picked from setup quality + market movement)
+# HIGH_MIN_RISK_PER_TRADE_PCT=2 / HIGH_MAX_RISK_PER_TRADE_PCT=10   per-trade range after the weekly win-rate gate unlocks HIGH mode
+# WEEKLY_WIN_RATE_TARGET=80, WEEKLY_MIN_TRADES=10   the weekly gate
+# MAX_OPEN_TRADES=unlimited    max simultaneous EA trades (number, or empty/inf = no limit)
+# MAX_TRADES_PER_SYMBOL=1      max simultaneous EA trades on one symbol
+PEAK_RISK_MIN_PCT = _env_first(("MAX_TOTAL_RISK_PCT", "PEAK_RISK_MIN_PCT"), 35)
+PEAK_RISK_MAX_PCT = _env_first(("MAX_TOTAL_RISK_HIGH_PCT", "PEAK_RISK_MAX_PCT"), 40)
+MAX_OPEN_TRADES = _env_limit("MAX_OPEN_TRADES")
+MAX_TRADES_PER_SYMBOL = _env_limit("MAX_TRADES_PER_SYMBOL") or 1
 OFFPEAK_RISK_PCT = _env_float("OFFPEAK_RISK_PCT", 5)
 MIN_STRATEGY_WIN_RATE = _env_float("MIN_STRATEGY_WIN_RATE", 90)
 # Quality tiers inside the peak window: >= HIGH -> total open risk up to PEAK_RISK_MAX_PCT (40),
@@ -358,8 +388,10 @@ def _loss_per_lot(sym_info, entry, sl, mt5=None, order_type=None):
     return lpl
 
 
-NORMAL_MAX_RISK_PCT = _env_float("NORMAL_MAX_RISK_PCT", 10)      # per-trade ceiling in NORMAL mode (dynamic 1-10%)
-NORMAL_MIN_RISK_PCT = _env_float("NORMAL_MIN_RISK_PCT", 1)
+NORMAL_MIN_RISK_PCT = _env_first(("MIN_RISK_PER_TRADE_PCT", "NORMAL_MIN_RISK_PCT"), 1)
+NORMAL_MAX_RISK_PCT = max(NORMAL_MIN_RISK_PCT, _env_first(("MAX_RISK_PER_TRADE_PCT", "NORMAL_MAX_RISK_PCT"), 2))
+HIGH_MIN_RISK_PCT = _env_float("HIGH_MIN_RISK_PER_TRADE_PCT", 2)
+HIGH_MAX_RISK_PCT = max(HIGH_MIN_RISK_PCT, _env_float("HIGH_MAX_RISK_PER_TRADE_PCT", 10))
 WEEKLY_WIN_RATE_TARGET = _env_float("WEEKLY_WIN_RATE_TARGET", 80)  # % of closed trades in the last 7 days that must win
 WEEKLY_MIN_TRADES = int(_env_float("WEEKLY_MIN_TRADES", 10))       # sample needed before high-risk can unlock
 _weekly_cache = {"t": 0.0, "v": None}
@@ -395,7 +427,7 @@ def weekly_performance(mt5, max_age=300):
         "trades_7d": n, "wins": wins, "losses": losses, "win_rate_pct": win_rate,
         "net_profit_7d": net,
         "profit_factor": round(gross_win / gross_loss, 2) if gross_loss > 0 else None,
-        "rule": f"HIGH risk (35/40% tiers) unlocks when last-7-day win rate >= {WEEKLY_WIN_RATE_TARGET}% over >= {WEEKLY_MIN_TRADES} closed trades with net profit > 0; otherwise NORMAL (dynamic 1-{NORMAL_MAX_RISK_PCT}% per trade).",
+        "rule": f"HIGH mode (per-trade {HIGH_MIN_RISK_PCT}-{HIGH_MAX_RISK_PCT}%) unlocks when last-7-day win rate >= {WEEKLY_WIN_RATE_TARGET}% over >= {WEEKLY_MIN_TRADES} closed trades with net profit > 0; otherwise NORMAL ({NORMAL_MIN_RISK_PCT}-{NORMAL_MAX_RISK_PCT}% per trade). Total open risk cap {PEAK_RISK_MIN_PCT}% ({PEAK_RISK_MAX_PCT}% for quality >= {QUALITY_HIGH}).",
     }
     if _weekly_cache["v"] is not None and _weekly_cache["v"]["mode"] != perf["mode"]:
         log_event("WARN", "RISK_MODE", f"Risk mode changed {_weekly_cache['v']['mode']} -> {perf['mode']}", perf)
@@ -403,11 +435,13 @@ def weekly_performance(mt5, max_age=300):
     return perf
 
 
-def dynamic_risk_pct(mt5, broker_symbol, quality=None):
-    """NORMAL-mode risk per trade, 1-10% of equity. Higher setup quality and a cleaner, more trending market (M15
-    efficiency ratio) raise it; choppy/spiky markets lower it."""
+def dynamic_risk_pct(mt5, broker_symbol, quality=None, lo=None, hi=None):
+    """Per-trade risk % of equity inside [lo, hi] (defaults: the NORMAL range). Higher setup quality and a cleaner,
+    more trending market (M15 efficiency ratio) push it toward hi; choppy markets toward lo."""
+    lo = NORMAL_MIN_RISK_PCT if lo is None else lo
+    hi = NORMAL_MAX_RISK_PCT if hi is None else hi
     q = DEFAULT_QUALITY if quality is None else float(quality)
-    base = 2.0 + (min(max(q, 70.0), 100.0) - 70.0) / 30.0 * 6.0  # 2% .. 8%
+    q_score = (min(max(q, 70.0), 100.0) - 70.0) / 30.0  # 0..1
     er = 0.5
     try:
         rates = mt5.copy_rates_from_pos(broker_symbol, mt5.TIMEFRAME_M15, 0, 22)
@@ -417,9 +451,8 @@ def dynamic_risk_pct(mt5, broker_symbol, quality=None):
             er = abs(closes[-1] - closes[0]) / path if path > 0 else 0.0
     except Exception:
         pass
-    risk = base * (0.75 + 0.5 * er)  # trending (er~1) x1.25, choppy (er~0) x0.75
-    return round(min(NORMAL_MAX_RISK_PCT, max(NORMAL_MIN_RISK_PCT, risk)), 2)
-MIN_SL_POINTS = {"XAUUSD": 300, "BTCUSD": 15000, "EURUSD": 50, "GBPUSD": 50, "AUDUSD": 50}
+    score = 0.5 * q_score + 0.5 * min(max(er, 0.0), 1.0)
+    return round(lo + score * (hi - lo), 2)
 
 
 def min_sl_check(sym_info, broker_symbol, price, sl):
@@ -495,7 +528,8 @@ def get_open_ea_positions(mt5, broker_symbol=None):
 
 
 def has_open_position(mt5, broker_symbol):
-    return len(get_open_ea_positions(mt5, broker_symbol)) > 0
+    """True once the symbol already holds MAX_TRADES_PER_SYMBOL EA trades (default 1)."""
+    return len(get_open_ea_positions(mt5, broker_symbol)) >= MAX_TRADES_PER_SYMBOL
 
 
 # --- ORDER EXECUTION & MODIFICATION ---
@@ -520,11 +554,15 @@ def send_headway_mt5_trade(mt5, broker_symbol, action, sl, tp, comment="Railway 
         volume = float(sym_info.volume_min)
         sizing = None
         perf = weekly_performance(mt5)
-        if perf["mode"] == "HIGH" and risk_pct is not None:
-            risk_pct = float(risk_pct)  # earned high-risk tier (35/40%) from the caller
+        if perf["mode"] == "HIGH":
+            lo_pt, hi_pt = HIGH_MIN_RISK_PCT, HIGH_MAX_RISK_PCT
         else:
-            # NORMAL mode: place the trade once a setup is seen, risk 1-10% of equity depending on market movement
-            risk_pct = dynamic_risk_pct(mt5, broker_symbol, quality)
+            lo_pt, hi_pt = NORMAL_MIN_RISK_PCT, NORMAL_MAX_RISK_PCT
+        risk_pct = dynamic_risk_pct(mt5, broker_symbol, quality, lo_pt, hi_pt)
+        open_now = len(get_open_ea_positions(mt5))
+        if MAX_OPEN_TRADES is not None and open_now >= MAX_OPEN_TRADES:
+            log_event("WARN", "MAX_TRADES", f"{broker_symbol} trade skipped: {open_now} open trades, limit {MAX_OPEN_TRADES}")
+            return {"success": False, "error": "max open trades reached"}
         if risk_pct is not None:
             acct = mt5.account_info()
             equity = float(acct.equity) if acct else 0.0
@@ -533,7 +571,7 @@ def send_headway_mt5_trade(mt5, broker_symbol, action, sl, tp, comment="Railway 
             if total_risk_cap_pct(quality) <= 0:
                 log_event("INFO", "QUALITY", f"{broker_symbol} trade skipped: quality {quality} below {QUALITY_MIN}")
                 return {"success": False, "error": "quality below minimum"}
-            if risk_pct < 0.5:
+            if risk_pct < lo_pt:
                 log_event("WARN", "RISK_CAP", f"{broker_symbol} trade skipped: open trades already use the {total_risk_cap_pct(quality)}% total risk cap")
                 return {"success": False, "error": "total open risk cap reached"}
             vol, sizing = calc_volume_for_risk(mt5, sym_info, order_type, price, sl, float(risk_pct))
@@ -1772,6 +1810,22 @@ def status():
         "last_5m_scan": state.get("last_5m_scan"),
         "promoted_strategies_live": promoted_count,
         "open_shadow_predictions": sum(1 for p in state["shadow_predictions"] if p["status"] == "OPEN")
+    }), 200
+
+
+@app.route("/risk-config", methods=["GET"])
+def risk_config_route():
+    if not is_authorized():
+        return jsonify({"error": "Unauthorized"}), 401
+    return jsonify({
+        "MAX_TOTAL_RISK_PCT": PEAK_RISK_MIN_PCT, "MAX_TOTAL_RISK_HIGH_PCT": PEAK_RISK_MAX_PCT,
+        "OFFPEAK_RISK_PCT": OFFPEAK_RISK_PCT,
+        "MIN_RISK_PER_TRADE_PCT": NORMAL_MIN_RISK_PCT, "MAX_RISK_PER_TRADE_PCT": NORMAL_MAX_RISK_PCT,
+        "HIGH_MIN_RISK_PER_TRADE_PCT": HIGH_MIN_RISK_PCT, "HIGH_MAX_RISK_PER_TRADE_PCT": HIGH_MAX_RISK_PCT,
+        "WEEKLY_WIN_RATE_TARGET": WEEKLY_WIN_RATE_TARGET, "WEEKLY_MIN_TRADES": WEEKLY_MIN_TRADES,
+        "MAX_OPEN_TRADES": MAX_OPEN_TRADES if MAX_OPEN_TRADES is not None else "unlimited",
+        "MAX_TRADES_PER_SYMBOL": MAX_TRADES_PER_SYMBOL,
+        "QUALITY_HIGH": QUALITY_HIGH, "QUALITY_MIN": QUALITY_MIN,
     }), 200
 
 
