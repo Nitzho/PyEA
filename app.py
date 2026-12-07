@@ -39,8 +39,6 @@ def _env_float(name, default):
 
 TRADE_START = time(int(_env_float("TRADE_START_HOUR", 6)), 0)
 TRADE_END = time(int(_env_float("TRADE_END_HOUR", 22)), 0)
-PEAK_START = time(int(_env_float("PEAK_START_HOUR", 8)), 0)
-PEAK_END = time(int(_env_float("PEAK_END_HOUR", 18)), 0)
 def _env_first(names, default):
     """First Railway variable in `names` that is set (lets new names replace old ones without breaking them)."""
     for n in names:
@@ -68,14 +66,15 @@ def _env_limit(name):
 # HIGH_MIN_RISK_PER_TRADE_PCT=2 / HIGH_MAX_RISK_PER_TRADE_PCT=10   per-trade range after the weekly win-rate gate unlocks HIGH mode
 # WEEKLY_WIN_RATE_TARGET=80, WEEKLY_MIN_TRADES=10   the weekly gate
 # MAX_OPEN_TRADES=unlimited    max simultaneous EA trades (number, or empty/inf = no limit)
-# MAX_TRADES_PER_SYMBOL=1      max simultaneous EA trades on one symbol
+# MAX_TRADES_PER_SYMBOL=unlimited   max simultaneous EA trades on one symbol
+# SAME_SYMBOL_COOLDOWN_MIN=30      minutes to wait before another trade on the same symbol
 PEAK_RISK_MIN_PCT = _env_first(("MAX_TOTAL_RISK_PCT", "PEAK_RISK_MIN_PCT"), 35)
 PEAK_RISK_MAX_PCT = _env_first(("MAX_TOTAL_RISK_HIGH_PCT", "PEAK_RISK_MAX_PCT"), 40)
 MAX_OPEN_TRADES = _env_limit("MAX_OPEN_TRADES")
-MAX_TRADES_PER_SYMBOL = _env_limit("MAX_TRADES_PER_SYMBOL") or 1
-OFFPEAK_RISK_PCT = _env_float("OFFPEAK_RISK_PCT", 5)
+MAX_TRADES_PER_SYMBOL = _env_limit("MAX_TRADES_PER_SYMBOL")  # None = unlimited
+SAME_SYMBOL_COOLDOWN_MIN = _env_float("SAME_SYMBOL_COOLDOWN_MIN", 30)  # min minutes between new trades on one symbol (stops duplicate stacking of one setup)
 MIN_STRATEGY_WIN_RATE = _env_float("MIN_STRATEGY_WIN_RATE", 90)
-# Quality tiers inside the peak window: >= HIGH -> total open risk up to PEAK_RISK_MAX_PCT (40),
+# Quality tiers (any time of day): >= HIGH -> total open risk up to PEAK_RISK_MAX_PCT (40),
 # >= MIN (but < HIGH) -> up to PEAK_RISK_MIN_PCT (35), below MIN -> no trade.
 QUALITY_HIGH = _env_float("QUALITY_HIGH", 90)
 QUALITY_MIN = _env_float("QUALITY_MIN", 70)
@@ -322,21 +321,11 @@ def is_market_open():
     return TRADE_START <= now.time() < TRADE_END
 
 
-def is_peak_hours():
-    """Peak window (default Mon-Fri 08:00-18:00 UTC) allows the large risk tier."""
-    now = datetime.now(timezone.utc)
-    if now.weekday() in (5, 6):
-        return False
-    return PEAK_START <= now.time() < PEAK_END
-
-
 DEFAULT_QUALITY = 75.0  # used for trades with no quality score (re-entries, force test)
 
 
 def total_risk_cap_pct(quality=None):
-    """Max summed risk of ALL open EA trades. Peak hours: 40% if quality >= 90, 35% if 70-90, 0 below 70. Off-peak: 5%."""
-    if not is_peak_hours():
-        return OFFPEAK_RISK_PCT
+    """Max summed risk of ALL open EA trades (any time of day): 40% if quality >= 90, 35% if 70-90, 0 below 70."""
     q = DEFAULT_QUALITY if quality is None else float(quality)
     if q >= QUALITY_HIGH:
         return PEAK_RISK_MAX_PCT
@@ -528,8 +517,16 @@ def get_open_ea_positions(mt5, broker_symbol=None):
 
 
 def has_open_position(mt5, broker_symbol):
-    """True once the symbol already holds MAX_TRADES_PER_SYMBOL EA trades (default 1)."""
-    return len(get_open_ea_positions(mt5, broker_symbol)) >= MAX_TRADES_PER_SYMBOL
+    """True when a new trade on this symbol should wait: it already holds MAX_TRADES_PER_SYMBOL trades (default
+    unlimited), or its newest EA trade opened less than SAME_SYMBOL_COOLDOWN_MIN minutes ago."""
+    positions = get_open_ea_positions(mt5, broker_symbol)
+    if MAX_TRADES_PER_SYMBOL is not None and len(positions) >= MAX_TRADES_PER_SYMBOL:
+        return True
+    if positions and SAME_SYMBOL_COOLDOWN_MIN > 0:
+        newest = max(float(getattr(p, "time", 0) or 0) for p in positions)
+        if newest and time_module.time() - newest < SAME_SYMBOL_COOLDOWN_MIN * 60:
+            return True
+    return False
 
 
 # --- ORDER EXECUTION & MODIFICATION ---
@@ -1801,7 +1798,6 @@ def status():
     return jsonify({
         "status": "Headway MT5 Container Active",
         "market_open": is_market_open(),
-        "peak_hours": is_peak_hours(),
         "risk_pct_now": current_risk_pct(),
         "test_all_hours": TEST_ALL_HOURS,
         "total_open_risk_cap_pct": total_risk_cap_pct(),
@@ -1819,12 +1815,12 @@ def risk_config_route():
         return jsonify({"error": "Unauthorized"}), 401
     return jsonify({
         "MAX_TOTAL_RISK_PCT": PEAK_RISK_MIN_PCT, "MAX_TOTAL_RISK_HIGH_PCT": PEAK_RISK_MAX_PCT,
-        "OFFPEAK_RISK_PCT": OFFPEAK_RISK_PCT,
+        "SAME_SYMBOL_COOLDOWN_MIN": SAME_SYMBOL_COOLDOWN_MIN,
         "MIN_RISK_PER_TRADE_PCT": NORMAL_MIN_RISK_PCT, "MAX_RISK_PER_TRADE_PCT": NORMAL_MAX_RISK_PCT,
         "HIGH_MIN_RISK_PER_TRADE_PCT": HIGH_MIN_RISK_PCT, "HIGH_MAX_RISK_PER_TRADE_PCT": HIGH_MAX_RISK_PCT,
         "WEEKLY_WIN_RATE_TARGET": WEEKLY_WIN_RATE_TARGET, "WEEKLY_MIN_TRADES": WEEKLY_MIN_TRADES,
         "MAX_OPEN_TRADES": MAX_OPEN_TRADES if MAX_OPEN_TRADES is not None else "unlimited",
-        "MAX_TRADES_PER_SYMBOL": MAX_TRADES_PER_SYMBOL,
+        "MAX_TRADES_PER_SYMBOL": MAX_TRADES_PER_SYMBOL if MAX_TRADES_PER_SYMBOL is not None else "unlimited",
         "QUALITY_HIGH": QUALITY_HIGH, "QUALITY_MIN": QUALITY_MIN,
     }), 200
 
