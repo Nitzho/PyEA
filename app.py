@@ -21,6 +21,10 @@ def _plain(obj):
     """Copy an MT5 namedtuple (RPyC netref) into a plain dict *before* the connection is closed."""
     if obj is None:
         return None
+    if isinstance(obj, (list, tuple)) and not hasattr(obj, "_asdict"):
+        return [_plain(x) for x in obj]
+    if isinstance(obj, dict):
+        return {str(k): _plain(v) if isinstance(v, (dict, list, tuple)) else v for k, v in obj.items()}
     d = obj._asdict()
     return {str(k): (v if isinstance(v, (int, float, str, bool, type(None))) else str(v)) for k, v in dict(d).items()}
 
