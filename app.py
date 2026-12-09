@@ -7,7 +7,7 @@ import traceback
 import time as time_module
 from mt5linux import MetaTrader5
 from collections import deque
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timezone, timedelta
 from flask import Flask, jsonify, request
 
 
@@ -1188,8 +1188,6 @@ def _grab_screen_png():
 
 
 @app.route("/screenshot", methods=["GET"])
-@app.route("/trade-screenshot", methods=["GET"])
-@app.route("/trade/screenshot", methods=["GET"])
 @app.route("/debug/screen.png", methods=["GET"])
 def debug_screen():
     """Screenshot of the virtual display (MT5 terminal). Open: /screenshot?key=API_SECRET"""
@@ -1199,6 +1197,89 @@ def debug_screen():
     if data is None:
         return jsonify({"error": "screenshot failed", "display": os.environ.get("DISPLAY", ":99"), "details": errors}), 500
     return app.response_class(data, mimetype="image/png", headers={"Cache-Control": "no-store"})
+
+
+@app.route("/All-screenshot", methods=["GET"])
+@app.route("/all-screenshot", methods=["GET"])
+def all_screenshot():
+    """One page with everything: MT5 screen image, account, open trades, closed trades, strategy scan, timeframes, logs, config.
+    Open: /All-screenshot?key=API_SECRET  (read-only, places no orders)"""
+    if not is_authorized():
+        return jsonify({"error": "Unauthorized"}), 401
+    import base64
+    import html as _h
+
+    def table(rows, cols):
+        if not rows:
+            return "<p class=m>none</p>"
+        head = "".join(f"<th>{_h.escape(str(c))}</th>" for c in cols)
+        body = "".join("<tr>" + "".join(f"<td>{_h.escape(str(r.get(c, '')))}</td>" for c in cols) + "</tr>" for r in rows)
+        return f"<table><tr>{head}</tr>{body}</table>"
+
+    sections = []
+    png, _errs = _grab_screen_png()
+    if png:
+        sections.append(("MT5 screen (terminal / trade tab)", f'<img src="data:image/png;base64,{base64.b64encode(png).decode()}">'))
+    else:
+        sections.append(("MT5 screen", f"<p class=m>screenshot failed: {_h.escape(str(_errs))}</p>"))
+    mt5 = None
+    try:
+        mt5 = connect_and_login()
+        info = mt5.account_info()
+        if info:
+            a = _plain(info)
+            keep = ["login", "server", "currency", "balance", "equity", "margin", "margin_free", "profit", "leverage"]
+            sections.append(("Account", table([{k: a.get(k) for k in keep}], keep)))
+        rows = []
+        for p in get_open_ea_positions(mt5):
+            rows.append({"symbol": p.symbol, "type": "BUY" if p.type == mt5.POSITION_TYPE_BUY else "SELL", "volume": p.volume,
+                         "open": p.price_open, "now": p.price_current, "sl": p.sl, "tp": p.tp, "profit": p.profit, "comment": p.comment})
+        sections.append((f"Open trades by this EA ({len(rows)})", table(rows, ["symbol", "type", "volume", "open", "now", "sl", "tp", "profit", "comment"])))
+        try:
+            now = datetime.now(timezone.utc)
+            deals = mt5.history_deals_get(now - timedelta(days=7), now) or []
+            drows = [{"time": datetime.fromtimestamp(d.time, timezone.utc).strftime("%m-%d %H:%M"), "symbol": d.symbol,
+                      "type": "BUY" if d.type == 0 else "SELL", "entry": "in" if d.entry == 0 else "out", "volume": d.volume,
+                      "price": d.price, "profit": d.profit, "comment": d.comment}
+                     for d in deals if d.magic == MAGIC_NUMBER][-40:]
+            sections.append((f"Closed/placed deals, last 7 days (last {len(drows)})", table(drows[::-1], ["time", "symbol", "type", "entry", "volume", "price", "profit", "comment"])))
+        except Exception as exc:
+            sections.append(("Deals history", f"<p class=m>error: {_h.escape(str(exc))}</p>"))
+        scan_rows = []
+        for b in BASE_SYMBOLS:
+            sym = b + SYMBOL_SUFFIX
+            try:
+                mt5.symbol_select(sym, True)
+                setup, reps = scan_symbol(mt5, sym)
+                for r in reps:
+                    scan_rows.append({"symbol": sym, "chain": r.get("chain"), "bias": r.get("bias"), "readiness": r.get("readiness"),
+                                      "%K": r.get("main"), "%D": r.get("signal"), "result": "SETUP READY" if r.get("setup") else r.get("reason")})
+            except Exception as exc:
+                scan_rows.append({"symbol": sym, "result": f"error: {exc}"})
+        sections.append(("Strategy scan (dry run)", table(scan_rows, ["symbol", "chain", "bias", "readiness", "%K", "%D", "result"])))
+        try:
+            tf = check_all_timeframes(mt5)
+            trows = [{"symbol": s_, **{k: f"{v.get('bars')}/{v.get('needed')}" for k, v in d.items() if isinstance(v, dict)}} for s_, d in tf.items()]
+            sections.append(("Timeframe bars (D1,H4,H1,M30,M15)", table(trows, ["symbol", "D1", "H4", "H1", "M30", "M15"])))
+        except Exception as exc:
+            sections.append(("Timeframes", f"<p class=m>error: {_h.escape(str(exc))}</p>"))
+    except Exception as exc:
+        sections.append(("MT5 connection", f"<p class=m>error: {_h.escape(str(exc))}</p>"))
+    finally:
+        close_mt5(mt5)
+    cfg = {"RISK_NORMAL_PCT": RISK_NORMAL_PCT, "RISK_SPECIAL_PCT": RISK_SPECIAL_PCT, "ENV_DEVIATION_PCT": ENV_DEVIATION_PCT,
+           "STOCH_TF": STOCH_TF_MODE, "MIN_RR": MIN_RR, "MAX_OPEN_TRADES": MAX_OPEN_TRADES,
+           "MAX_TRADES_PER_SYMBOL": MAX_TRADES_PER_SYMBOL, "COOLDOWN_MIN": SAME_SYMBOL_COOLDOWN_MIN, "last_scan": load_state().get("last_scan")}
+    sections.append(("Config / status", table([cfg], list(cfg))))
+    logs = [{"time": l.get("timestamp_utc"), "level": l.get("level"), "tag": l.get("category"), "message": l.get("message")}
+            for l in list(EVENT_LOGS)[:60]]
+    sections.append(("Logs (newest first)", table(logs, ["time", "level", "tag", "message"])))
+    page = ("<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'><title>PyEA - everything</title>"
+            "<style>body{font:13px system-ui;background:#111;color:#ddd;margin:8px}h2{color:#6cf;margin:18px 0 6px}img{max-width:100%}"
+            "table{border-collapse:collapse;display:block;overflow-x:auto}td,th{border:1px solid #333;padding:3px 6px;text-align:left;white-space:nowrap}"
+            ".m{color:#888}</style><h1>PyEA - " + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC") + "</h1>"
+            + "".join(f"<h2>{_h.escape(t)}</h2>{b}" for t, b in sections))
+    return app.response_class(page, mimetype="text/html", headers={"Cache-Control": "no-store"})
 
 
 @app.route("/test-rpyc", methods=["GET"])
