@@ -322,13 +322,8 @@ def default_state():
 
 
 def is_market_open():
-    """Checks if current UTC time is inside the trading window (default Mon-Fri 06:00-22:00 UTC)."""
-    if TEST_ALL_HOURS:
-        return True
-    now = datetime.now(timezone.utc)
-    if now.weekday() in (5, 6):
-        return False
-    return TRADE_START <= now.time() < TRADE_END
+    """Trading hours removed: the strategy may scan and trade at any time (the broker rejects orders while closed)."""
+    return True
 
 
 
@@ -884,8 +879,7 @@ def status():
     return jsonify({
         "status": "Stoch(21,3,3)+Env(14)+FVG EA",
         "market_open": is_market_open(),
-        "trade_window_utc": "{:%H:%M}-{:%H:%M} Mon-Fri".format(TRADE_START, TRADE_END),
-        "test_all_hours": TEST_ALL_HOURS,
+        "trading_hours": "none (24/5, always scanning)",
         "missing_env": MISSING_ENV,
         "utc_time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
         "last_scan": load_state().get("last_scan"),
@@ -1194,6 +1188,8 @@ def _grab_screen_png():
 
 
 @app.route("/screenshot", methods=["GET"])
+@app.route("/trade-screenshot", methods=["GET"])
+@app.route("/trade/screenshot", methods=["GET"])
 @app.route("/debug/screen.png", methods=["GET"])
 def debug_screen():
     """Screenshot of the virtual display (MT5 terminal). Open: /screenshot?key=API_SECRET"""
