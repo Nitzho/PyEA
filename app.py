@@ -508,8 +508,8 @@ def _tp_candidates(data, direction, price):
     return sorted((x for x in c1 if x < price), reverse=True)
 
 
-# ---- Step 1: daily bias with CRT (Candle Range Theory), computed at BIAS_TIMES_UTC (03:00 and 12:05) --------
-BIAS_TIMES_UTC = [tuple(int(x) for x in t.strip().split(":")) for t in os.environ.get("BIAS_TIMES_UTC", "03:00,12:05").split(",") if t.strip()]
+# ---- Step 1: daily bias with CRT (Candle Range Theory), computed at 00:00 UTC (scan window 00:00-00:10; BIAS_TIMES_UTC) --------
+BIAS_TIMES_UTC = [tuple(int(x) for x in t.strip().split(":")) for t in os.environ.get("BIAS_TIMES_UTC", "00:00").split(",") if t.strip()]
 
 
 def crt_daily_bias(highs, lows, closes):
@@ -538,13 +538,13 @@ def _latest_bias_slot(now):
     return f"{y:%Y-%m-%d}-{t[0]:02d}:{t[1]:02d}"
 
 
-def ensure_daily_bias(mt5, state):
-    """Recomputes the CRT bias of every symbol when a new bias time (03:00 / 12:05 UTC) has passed. Saves to state."""
+def ensure_daily_bias(mt5, state, force=False):
+    """Recomputes the CRT bias of every symbol when a new bias time (00:00 UTC) has passed. Saves to state."""
     slot = _latest_bias_slot(datetime.now(timezone.utc))
     store = state.setdefault("crt_bias", {})
     for base in BASE_SYMBOLS:
         sym = base + SYMBOL_SUFFIX
-        if (store.get(sym) or {}).get("slot") == slot:
+        if not force and (store.get(sym) or {}).get("slot") == slot:
             continue
         try:
             mt5.symbol_select(sym, True)
@@ -960,6 +960,23 @@ def strategy_config():
         "SAME_SYMBOL_COOLDOWN_MIN": SAME_SYMBOL_COOLDOWN_MIN, "MIN_SL_POINTS": MIN_SL_POINTS,
         "BIAS_TIMES_UTC": BIAS_TIMES_UTC, "crt_bias": load_state().get("crt_bias", {}),
     }), 200
+
+
+@app.route("/crt-bias-scan", methods=["GET"])
+def crt_bias_scan():
+    """Forces a CRT daily-bias scan now and stamps it as today's 00:00 UTC bias (trading then uses it). ?force=0 only shows."""
+    if not is_authorized():
+        return jsonify({"error": "Unauthorized"}), 401
+    mt5 = None
+    try:
+        if request.args.get("force", "1") != "0":
+            mt5 = connect_and_login()
+            ensure_daily_bias(mt5, load_state(), force=True)
+        return jsonify({"BIAS_TIMES_UTC": BIAS_TIMES_UTC, "crt_bias": load_state().get("crt_bias", {})}), 200
+    except Exception as exc:
+        return jsonify({"error": str(exc)}), 200
+    finally:
+        close_mt5(mt5)
 
 
 @app.route("/strategy-scan", methods=["GET"])
