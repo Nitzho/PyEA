@@ -317,7 +317,7 @@ def log_trade_to_console(symbol, action, entry, sl, tp, rationale):
 
 # --- PERSISTENT STATE ---
 def default_state():
-    return {"traded_setups": {}, "last_scan": None}
+    return {"traded_setups": {}, "last_scan": None, "crt_bias": {}}
 
 
 
@@ -508,8 +508,64 @@ def _tp_candidates(data, direction, price):
     return sorted((x for x in c1 if x < price), reverse=True)
 
 
+# ---- Step 1: daily bias with CRT (Candle Range Theory), computed at BIAS_TIMES_UTC (03:00 and 12:05) --------
+BIAS_TIMES_UTC = [tuple(int(x) for x in t.strip().split(":")) for t in os.environ.get("BIAS_TIMES_UTC", "03:00,12:05").split(",") if t.strip()]
+
+
+def crt_daily_bias(highs, lows, closes):
+    """CRT on D1. C1 = range candle, C2 = manipulation candle that sweeps one side of C1 and closes back inside it.
+    C2 swept the HIGH and is back inside -> SELL bias (C3 expected to go down); swept the LOW and back inside -> BUY.
+    Tries the forming day as C2 first (live sweep that has already returned inside), then the last closed day."""
+    for c1, c2 in ((-2, -1), (-3, -2)):  # (range candle, manipulation candle)
+        h1, l1, hi, lo, cl = highs[c1], lows[c1], highs[c2], lows[c2], closes[c2]
+        swept_hi, swept_lo = hi > h1, lo < l1
+        if swept_hi and not swept_lo and l1 <= cl <= h1:
+            return "SELL", f"D1 C2 swept C1 high {h1} and closed back inside (C2 {'forming' if c2 == -1 else 'closed'})"
+        if swept_lo and not swept_hi and l1 <= cl <= h1:
+            return "BUY", f"D1 C2 swept C1 low {l1} and closed back inside (C2 {'forming' if c2 == -1 else 'closed'})"
+    return None, "no CRT sweep-and-return on D1 (neutral: no trades for this symbol)"
+
+
+def _latest_bias_slot(now):
+    """Id of the most recent bias time that has passed (UTC); before the first time today it is yesterday's last one."""
+    times = sorted(BIAS_TIMES_UTC)
+    passed = [t for t in times if (now.hour, now.minute) >= t]
+    if passed:
+        t = passed[-1]
+        return f"{now:%Y-%m-%d}-{t[0]:02d}:{t[1]:02d}"
+    y = now - timedelta(days=1)
+    t = times[-1]
+    return f"{y:%Y-%m-%d}-{t[0]:02d}:{t[1]:02d}"
+
+
+def ensure_daily_bias(mt5, state):
+    """Recomputes the CRT bias of every symbol when a new bias time (03:00 / 12:05 UTC) has passed. Saves to state."""
+    slot = _latest_bias_slot(datetime.now(timezone.utc))
+    store = state.setdefault("crt_bias", {})
+    for base in BASE_SYMBOLS:
+        sym = base + SYMBOL_SUFFIX
+        if (store.get(sym) or {}).get("slot") == slot:
+            continue
+        try:
+            mt5.symbol_select(sym, True)
+            data = get_tf_rates(mt5, sym, "D1")
+            if data is None:
+                continue
+            _, _, h, l, c = data
+            bias, why = crt_daily_bias(h, l, c)
+            store[sym] = {"bias": bias or "NEUTRAL", "reason": why, "slot": slot}  # NEUTRAL blocks trades (any real bias != NEUTRAL)
+            log_event("INFO", "CRT_BIAS", f"{sym} daily bias {bias or 'NEUTRAL'} ({slot} UTC): {why}")
+        except Exception as exc:
+            log_event("WARN", "CRT_BIAS", f"{sym} bias error: {exc}")
+    save_state(state)
+
+
+def stored_day_bias(sym):
+    return ((load_state().get("crt_bias") or {}).get(sym) or {}).get("bias")
+
+
 # ---- Strategy chain evaluation ------------------------------------------------------------------------
-def evaluate_chain(mt5, broker_symbol, chain, sym_info, cache):
+def evaluate_chain(mt5, broker_symbol, chain, sym_info, cache, day_bias=None):
     """One timeframe chain. Returns (setup or None, report). tfs[0] = HTF (POI + TP), tfs[-1] = LTF (entry + SL).
     For the special 1D-4H-30M chain the H4 FVG must also sit inside the D1 POI and the M30 FVG inside the H4 FVG."""
     tfs = chain["tfs"]
@@ -530,6 +586,10 @@ def evaluate_chain(mt5, broker_symbol, chain, sym_info, cache):
     bias = st["bias"]
     if bias is None:
         rep["reason"] = "Stochastic %K and %D equal - no bias"
+        return None, rep
+    rep["crt_day_bias"] = day_bias
+    if day_bias is not None and bias != day_bias:
+        rep["reason"] = f"Stoch bias {bias} conflicts with CRT daily bias {day_bias}"
         return None, rep
 
     t, o, h, l, c = cache[tfs[0]]
@@ -572,7 +632,7 @@ def evaluate_chain(mt5, broker_symbol, chain, sym_info, cache):
     return setup, rep
 
 
-def scan_symbol(mt5, broker_symbol):
+def scan_symbol(mt5, broker_symbol, day_bias=None):
     """Runs the chains (special 1D-4H-30M first, then 1D-4H, 4H-30M, 1H-15M). First chain with a setup wins."""
     sym_info = mt5.symbol_info(broker_symbol)
     if not sym_info:
@@ -580,7 +640,7 @@ def scan_symbol(mt5, broker_symbol):
     cache, reports = {}, []
     for chain in STRATEGY_CHAINS:
         try:
-            setup, rep = evaluate_chain(mt5, broker_symbol, chain, sym_info, cache)
+            setup, rep = evaluate_chain(mt5, broker_symbol, chain, sym_info, cache, day_bias)
         except Exception as exc:
             setup, rep = None, {"chain": chain["name"], "reason": f"error: {exc}"}
         reports.append(rep)
@@ -684,6 +744,7 @@ def background_scan_and_trade():
     try:
         mt5 = connect_and_login()
         state = load_state()
+        ensure_daily_bias(mt5, state)
         traded = state.setdefault("traded_setups", {})
         cutoff = time_module.time() - 14 * 86400
         for k in [k for k, v in traded.items() if v < cutoff]:
@@ -696,7 +757,7 @@ def background_scan_and_trade():
                     continue
                 if has_open_position(mt5, broker_symbol):
                     continue
-                setup, reports = scan_symbol(mt5, broker_symbol)
+                setup, reports = scan_symbol(mt5, broker_symbol, (state.get('crt_bias', {}).get(broker_symbol) or {}).get('bias'))
                 if not setup:
                     continue
                 if setup["key"] in traded:
@@ -897,6 +958,7 @@ def strategy_config():
         "STOCH_TF": STOCH_TF_MODE, "MIN_RR": MIN_RR, "stoch": [STOCH_K, STOCH_D, STOCH_SLOW], "env_period": ENV_PERIOD,
         "chains": STRATEGY_CHAINS, "MAX_OPEN_TRADES": MAX_OPEN_TRADES, "MAX_TRADES_PER_SYMBOL": MAX_TRADES_PER_SYMBOL,
         "SAME_SYMBOL_COOLDOWN_MIN": SAME_SYMBOL_COOLDOWN_MIN, "MIN_SL_POINTS": MIN_SL_POINTS,
+        "BIAS_TIMES_UTC": BIAS_TIMES_UTC, "crt_bias": load_state().get("crt_bias", {}),
     }), 200
 
 
@@ -912,7 +974,7 @@ def strategy_scan():
             sym = b + SYMBOL_SUFFIX
             try:
                 mt5.symbol_select(sym, True)
-                setup, reports = scan_symbol(mt5, sym)
+                setup, reports = scan_symbol(mt5, sym, stored_day_bias(sym))
                 out[sym] = _plain({"setup": setup, "chains": reports})
             except Exception as exc:
                 out[sym] = {"error": str(exc)}
@@ -1250,13 +1312,13 @@ def all_screenshot():
             sym = b + SYMBOL_SUFFIX
             try:
                 mt5.symbol_select(sym, True)
-                setup, reps = scan_symbol(mt5, sym)
+                setup, reps = scan_symbol(mt5, sym, stored_day_bias(sym))
                 for r in reps:
-                    scan_rows.append({"symbol": sym, "chain": r.get("chain"), "bias": r.get("bias"), "readiness": r.get("readiness"),
+                    scan_rows.append({"symbol": sym, "chain": r.get("chain"), "bias": r.get("bias"), "crt_day": r.get("crt_day_bias"), "readiness": r.get("readiness"),
                                       "%K": r.get("main"), "%D": r.get("signal"), "result": "SETUP READY" if r.get("setup") else r.get("reason")})
             except Exception as exc:
                 scan_rows.append({"symbol": sym, "result": f"error: {exc}"})
-        sections.append(("Strategy scan (dry run)", table(scan_rows, ["symbol", "chain", "bias", "readiness", "%K", "%D", "result"])))
+        sections.append(("Strategy scan (dry run)", table(scan_rows, ["symbol", "chain", "bias", "crt_day", "readiness", "%K", "%D", "result"])))
         try:
             tf = check_all_timeframes(mt5)
             trows = [{"symbol": s_, **{k: f"{v.get('bars')}/{v.get('needed')}" for k, v in d.items() if isinstance(v, dict)}} for s_, d in tf.items()]
@@ -1463,7 +1525,7 @@ def test_all():
                     entry["error"] = "symbol not found"
                 else:
                     mt5.symbol_select(sym, True)
-                    setup, reports = scan_symbol(mt5, sym)
+                    setup, reports = scan_symbol(mt5, sym, stored_day_bias(sym))
                     entry["status"] = "SETUP READY" if setup else "no setup (see chains)"
                     entry["setup"] = _plain(setup) if setup else None
                     entry["chains"] = _plain(reports)
