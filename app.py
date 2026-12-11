@@ -43,35 +43,13 @@ def _env_float(name, default):
 
 TRADE_START = time(int(_env_float("TRADE_START_HOUR", 6)), 0)
 TRADE_END = time(int(_env_float("TRADE_END_HOUR", 18)), 0)
-def _env_first(names, default):
-    """First Railway variable in `names` that is set (lets new names replace old ones without breaking them)."""
-    for n in names:
-        if os.environ.get(n, "").strip():
-            return _env_float(n, default)
-    return float(default)
-
-
-def _env_limit(name):
-    """Count limit from a variable; empty / 0 / inf / infinity / unlimited / none = no limit (returns None)."""
-    v = os.environ.get(name, "").strip().lower()
-    if v in ("", "0", "inf", "infinity", "unlimited", "none", "no", "off"):
-        return None
-    try:
-        n = int(float(v))
-        return n if n > 0 else None
-    except ValueError:
-        return None
-
-
 # --- Railway variables (all optional; defaults shown) ---
 # RISK_NORMAL_PCT=40   % of equity risked per trade on the normal pairs 1D-4H, 4H-30M, 1H-15M
 # RISK_SPECIAL_PCT=50  % of equity risked per trade on the special 1D-4H-30M alignment
 # ENV_DEVIATION_PCT=0.1  Envelope(14) deviation % (MT5 default)
 # STOCH_TF=HTF         timeframe the Stochastic is read on: HTF (first TF of the chain) or LTF
 # MIN_RR=1.0           minimum reward:risk for the HTF take-profit
-# MAX_OPEN_TRADES=unlimited / MAX_TRADES_PER_SYMBOL=unlimited / SAME_SYMBOL_COOLDOWN_MIN=30
-MAX_OPEN_TRADES = _env_limit("MAX_OPEN_TRADES")
-MAX_TRADES_PER_SYMBOL = _env_limit("MAX_TRADES_PER_SYMBOL")  # None = unlimited
+# No trade-count limits (unlimited). SAME_SYMBOL_COOLDOWN_MIN=30 (0 = off) only spaces out new trades on one symbol.
 SAME_SYMBOL_COOLDOWN_MIN = _env_float("SAME_SYMBOL_COOLDOWN_MIN", 30)  # min minutes between new trades on one symbol
 
 # Strategy parameters (fixed by the strategy spec)
@@ -385,11 +363,9 @@ def get_open_ea_positions(mt5, broker_symbol=None):
 
 
 def has_open_position(mt5, broker_symbol):
-    """True when a new trade on this symbol should wait: it already holds MAX_TRADES_PER_SYMBOL trades (default
-    unlimited), or its newest EA trade opened less than SAME_SYMBOL_COOLDOWN_MIN minutes ago."""
+    """True when the newest open EA trade on this symbol opened less than SAME_SYMBOL_COOLDOWN_MIN minutes ago.
+    There is no cap on the number of trades."""
     positions = get_open_ea_positions(mt5, broker_symbol)
-    if MAX_TRADES_PER_SYMBOL is not None and len(positions) >= MAX_TRADES_PER_SYMBOL:
-        return True
     if positions and SAME_SYMBOL_COOLDOWN_MIN > 0:
         newest = max(float(getattr(p, "time", 0) or 0) for p in positions)
         if newest and time_module.time() - newest < SAME_SYMBOL_COOLDOWN_MIN * 60:
@@ -649,7 +625,7 @@ def evaluate_chain(mt5, broker_symbol, chain, sym_info, cache, day_bias=None):
             # Fallback: no LTF FVG, but the LTF Stoch follows the HTF direction with Env readiness (both lines beyond the band).
             lst = stoch_state(h2[:-1], l2[:-1], c2[:-1])
             if lst and lst["bias"] == bias and lst["readiness"] == "STRONG":
-                ext = min(l2[-13:-1]) if bias == "BUY" else max(h2[-13:-1])  # extreme of the last 12 closed LTF candles
+                ext = min(l2[-4:-1]) if bias == "BUY" else max(h2[-4:-1])  # back of the last 3 closed LTF candles
                 zone = {"low": ext, "high": ext, "ext": ext, "t": f"stoch-{t2[-2]}"}
                 rep["fallback"] = f"no {tf} FVG; {tf} Stoch {bias} with STRONG Env readiness"
         if not zone:
@@ -744,10 +720,6 @@ def send_headway_mt5_trade(mt5, broker_symbol, action, sl, tp, comment="Railway 
         if not ok_sl:
             log_event("WARN", "SL_FILTER", f"{broker_symbol} trade rejected: {sl_reason}")
             return {"success": False, "error": f"stop too tight: {sl_reason}", "final": True}
-        open_now = len(get_open_ea_positions(mt5))
-        if MAX_OPEN_TRADES is not None and open_now >= MAX_OPEN_TRADES:
-            log_event("WARN", "MAX_TRADES", f"{broker_symbol} trade skipped: {open_now} open trades, limit {MAX_OPEN_TRADES}")
-            return {"success": False, "error": "max open trades reached"}
 
         if fixed_volume is not None:
             volume = float(fixed_volume)
@@ -996,20 +968,18 @@ def status():
 
 
 @app.route("/risk-config", methods=["GET"])
-@app.route("/strategy-config", methods=["GET"])
 def strategy_config():
     if not is_authorized():
         return jsonify({"error": "Unauthorized"}), 401
     return jsonify({
         "RISK_NORMAL_PCT": RISK_NORMAL_PCT, "RISK_SPECIAL_PCT": RISK_SPECIAL_PCT, "ENV_DEVIATION_PCT": ENV_DEVIATION_PCT,
         "STOCH_TF": STOCH_TF_MODE, "MIN_RR": MIN_RR, "stoch": [STOCH_K, STOCH_D, STOCH_SLOW], "env_period": ENV_PERIOD,
-        "chains": STRATEGY_CHAINS, "MAX_OPEN_TRADES": MAX_OPEN_TRADES, "MAX_TRADES_PER_SYMBOL": MAX_TRADES_PER_SYMBOL,
+        "chains": STRATEGY_CHAINS,
         "SAME_SYMBOL_COOLDOWN_MIN": SAME_SYMBOL_COOLDOWN_MIN, "MIN_SL_POINTS": MIN_SL_POINTS,
         "BIAS_SCHEDULE": BIAS_RESCAN, "crt_bias": load_state().get("crt_bias", {}),
     }), 200
 
 
-@app.route("/crt-bias-scan", methods=["GET"])
 @app.route("/force-crt-scan", methods=["GET"])
 def crt_bias_scan():
     """Forces a CRT daily-bias scan now and stamps it as today's 00:00 UTC bias (trading then uses it). ?force=0 only shows."""
@@ -1256,37 +1226,6 @@ def close_force_trades():
         close_mt5(mt5)
 
 
-@app.route("/debug/mt5", methods=["GET"])
-def debug_mt5():
-    """Terminal diagnostics: wine processes and the tail of the terminal logs."""
-    if not is_authorized():
-        return jsonify({"error": "Unauthorized"}), 401
-    import glob
-    import subprocess
-    info = {}
-    try:
-        out = subprocess.run(["ps", "-eo", "pid,etime,args"], capture_output=True, text=True, timeout=10).stdout
-        info["processes"] = [l.strip() for l in out.splitlines() if "terminal64" in l or "python.exe" in l or "Xvfb" in l]
-    except Exception as e:
-        info["processes_error"] = str(e)
-    base = "/root/.wine/drive_c/Program Files/MetaTrader 5"
-    logs = {}
-    for pattern in ("logs/*.log", "MQL5/Logs/*.log", "Logs/*.log"):
-        for path in sorted(glob.glob(os.path.join(base, pattern)))[-3:]:
-            try:
-                with open(path, "rb") as f:
-                    data = f.read()[-6000:]
-                text = data.decode("utf-16", "ignore") if data[:2] in (b"\xff\xfe", b"\xfe\xff") else data.decode("utf-8", "ignore")
-                logs[path.replace(base + "/", "")] = text.splitlines()[-40:]
-            except Exception as e:
-                logs[path] = [f"read error: {e}"]
-    info["logs"] = logs
-    try:
-        with open("/tmp/mt5_terminal.log", "r", errors="ignore") as f:
-            info["wine_terminal_output"] = f.read().splitlines()[-40:]
-    except Exception:
-        info["wine_terminal_output"] = []
-    return jsonify(info), 200
 
 
 def _grab_screen_png():
@@ -1315,7 +1254,6 @@ def _grab_screen_png():
 
 
 @app.route("/screenshot", methods=["GET"])
-@app.route("/debug/screen.png", methods=["GET"])
 def debug_screen():
     """Screenshot of the virtual display (MT5 terminal). Open: /screenshot?key=API_SECRET"""
     if not is_authorized():
@@ -1327,7 +1265,6 @@ def debug_screen():
 
 
 @app.route("/All-screenshot", methods=["GET"])
-@app.route("/all-screenshot", methods=["GET"])
 def all_screenshot():
     """One page with everything: MT5 screen image, account, open trades, closed trades, strategy scan, timeframes, logs, config.
     Open: /All-screenshot?key=API_SECRET  (read-only, places no orders)"""
@@ -1395,8 +1332,7 @@ def all_screenshot():
     finally:
         close_mt5(mt5)
     cfg = {"RISK_NORMAL_PCT": RISK_NORMAL_PCT, "RISK_SPECIAL_PCT": RISK_SPECIAL_PCT, "ENV_DEVIATION_PCT": ENV_DEVIATION_PCT,
-           "STOCH_TF": STOCH_TF_MODE, "MIN_RR": MIN_RR, "MAX_OPEN_TRADES": MAX_OPEN_TRADES,
-           "MAX_TRADES_PER_SYMBOL": MAX_TRADES_PER_SYMBOL, "COOLDOWN_MIN": SAME_SYMBOL_COOLDOWN_MIN, "last_scan": load_state().get("last_scan")}
+           "STOCH_TF": STOCH_TF_MODE, "MIN_RR": MIN_RR, "COOLDOWN_MIN": SAME_SYMBOL_COOLDOWN_MIN, "last_scan": load_state().get("last_scan")}
     sections.append(("Config / status", table([cfg], list(cfg))))
     logs = [{"time": l.get("timestamp_utc"), "level": l.get("level"), "tag": l.get("category"), "message": l.get("message")}
             for l in list(EVENT_LOGS)[:60]]
@@ -1409,120 +1345,12 @@ def all_screenshot():
     return app.response_class(page, mimetype="text/html", headers={"Cache-Control": "no-store"})
 
 
-@app.route("/test-rpyc", methods=["GET"])
-def test_rpyc_bridge():
-    if not is_authorized():
-        return jsonify({"error": "Unauthorized"}), 401
-    info = {}
-    try:
-        import rpyc
-        info["linux_rpyc_version"] = getattr(rpyc, "__version__", "unknown")
-    except Exception as e:
-        info["linux_rpyc_error"] = str(e)
-
-    try:
-        conn = rpyc.classic.connect("127.0.0.1", 18812)
-        wine_rpyc_ver = conn.modules.rpyc.__version__
-        wine_mt5_ok = bool(conn.modules.MetaTrader5)
-        conn.close()
-        info["connect_ok"] = True
-        info["wine_rpyc_version"] = wine_rpyc_ver
-        info["wine_mt5_imported"] = wine_mt5_ok
-    except Exception as e:
-        info["connect_ok"] = False
-        info["connect_error"] = str(e)
-        info["trace"] = traceback.format_exc()
-
-    return jsonify(info), 200
 
 
-@app.route("/test-mt5-ipc", methods=["GET"])
-def test_mt5_ipc():
-    if not is_authorized():
-        return jsonify({"error": "Unauthorized"}), 401
-    mt5 = None
-    try:
-        mt5 = get_mt5()
-        init_ok = mt5.initialize(timeout=30000)
-        err = mt5.last_error()
-        term = _plain(mt5.terminal_info()) if init_ok and mt5.terminal_info() else None
-        acc = _plain(mt5.account_info()) if init_ok and mt5.account_info() else None
-        return jsonify({
-            "init_ok": init_ok,
-            "last_error": err,
-            "terminal_info": term,
-            "account_info": acc
-        }), 200
-    except Exception as e:
-        return jsonify({
-            "success": False,
-            "error": str(e),
-            "trace": traceback.format_exc()
-        }), 200
-    finally:
-        close_mt5(mt5)
 
 
-@app.route("/test-mt5-diag", methods=["GET"])
-def test_mt5_diag():
-    if not is_authorized():
-        return jsonify({"error": "Unauthorized"}), 401
-    import subprocess
-    mt5 = None
-    out = {}
-    try:
-        out["ps"] = subprocess.getoutput("ps -ef")
-        if os.path.exists("/tmp/mt5_stdout.log"):
-            with open("/tmp/mt5_stdout.log", "r", errors="replace") as f:
-                out["mt5_stdout_log"] = f.read()[-2000:]
-        mt5 = get_mt5()
-        ok_path = mt5.initialize(path=MT5_PATH, timeout=30000)
-        out["init_with_path"] = ok_path
-        out["err_after_path"] = mt5.last_error()
-        if ok_path and mt5.terminal_info():
-            out["terminal_info"] = _plain(mt5.terminal_info())
-    except Exception as e:
-        out["error"] = str(e)
-        out["trace"] = traceback.format_exc()
-    finally:
-        close_mt5(mt5)
-    return jsonify(out), 200
 
 
-@app.route("/test-mt5-init", methods=["GET"])
-def test_mt5_init():
-    if not is_authorized():
-        return jsonify({"error": "Unauthorized"}), 401
-    mt5 = None
-    res = {}
-    try:
-        mt5 = get_mt5()
-        ok1 = mt5.initialize(path=MT5_PATH, portable=True, timeout=30000)
-        res["init_portable_true"] = {"ok": ok1, "err": mt5.last_error()}
-        if not ok1:
-            ok2 = mt5.initialize(
-                path=MT5_PATH,
-                login=ACCOUNT_ID,
-                password=PASSWORD,
-                server=SERVER,
-                portable=True,
-                timeout=30000
-            )
-            res["init_with_creds"] = {"ok": ok2, "err": mt5.last_error()}
-
-        log_dir = "/root/.wine/drive_c/Program Files/MetaTrader 5/logs"
-        if os.path.isdir(log_dir):
-            files = sorted(os.listdir(log_dir))
-            if files:
-                latest = os.path.join(log_dir, files[-1])
-                with open(latest, "r", errors="replace") as f:
-                    res["mt5_terminal_log_tail"] = f.read()[-1500:]
-    except Exception as e:
-        res["error"] = str(e)
-        res["trace"] = traceback.format_exc()
-    finally:
-        close_mt5(mt5)
-    return jsonify(res), 200
 
 
 @app.route("/test-all", methods=["GET"])
