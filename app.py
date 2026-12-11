@@ -508,27 +508,27 @@ def _tp_candidates(data, direction, price):
     return sorted((x for x in c1 if x < price), reverse=True)
 
 
-# ---- Step 1: daily bias with CRT (Candle Range Theory), computed at 00:00 UTC (scan window 00:00-00:10; BIAS_TIMES_UTC) --------
-BIAS_TIMES_UTC = [tuple(int(x) for x in t.strip().split(":")) for t in os.environ.get("BIAS_TIMES_UTC", "00:00").split(",") if t.strip()]
+# ---- Step 1: daily bias with CRT (Candle Range Theory), computed at 00:00 UTC (then every 4h for symbols with no D1 signal) --------
+BIAS_RESCAN = "D1 daily at 00:00 UTC; symbols without a D1 signal re-scan on H4 CRT every 4 hours (00,04,08,12,16,20 UTC)"
 
 
-def _crt_d1(o, h, l, c):
-    """Daily Candle Range Theory on D1 (C1 = range candle, C2 = last closed day, C3 = today)."""
+def _crt_d1(o, h, l, c, tf="D1"):
+    """Candle Range Theory (C1 = range candle, C2 = last closed candle, C3 = current). Used on D1 first, then H4."""
     c1h, c1l = h[-3], l[-3]
     c2h, c2l, c2c = h[-2], l[-2], c[-2]
     c3h, c3l, c3c = h[-1], l[-1], c[-1]
     if c2l < c1l and c1l < c2c <= c1h:
-        return {"bias": "BUY", "confidence": 88, "reason": "D1 CRT: yesterday swept C1 low and closed back inside the range", "target": c1h}
+        return {"bias": "BUY", "confidence": 88, "reason": f"{tf} CRT: last closed candle swept C1 low and closed back inside the range", "target": c1h}
     if c2h > c1h and c1l <= c2c < c1h:
-        return {"bias": "SELL", "confidence": 88, "reason": "D1 CRT: yesterday swept C1 high and closed back inside the range", "target": c1l}
+        return {"bias": "SELL", "confidence": 88, "reason": f"{tf} CRT: last closed candle swept C1 high and closed back inside the range", "target": c1l}
     if c2c > c1h:
-        return {"bias": "BUY", "confidence": 78, "reason": "D1 CRT: yesterday closed above C1 high (breakout continuation)", "target": None}
+        return {"bias": "BUY", "confidence": 78, "reason": f"{tf} CRT: last closed candle closed above C1 high (breakout continuation)", "target": None}
     if c2c < c1l:
-        return {"bias": "SELL", "confidence": 78, "reason": "D1 CRT: yesterday closed below C1 low (breakout continuation)", "target": None}
+        return {"bias": "SELL", "confidence": 78, "reason": f"{tf} CRT: last closed candle closed below C1 low (breakout continuation)", "target": None}
     if c3l < c2l and c3c > c2l:
-        return {"bias": "BUY", "confidence": 72, "reason": "D1 CRT: today swept yesterday's low and is trading back above it", "target": c2h}
+        return {"bias": "BUY", "confidence": 72, "reason": f"{tf} CRT: current candle swept the previous candle's low and is trading back above it", "target": c2h}
     if c3h > c2h and c3c < c2h:
-        return {"bias": "SELL", "confidence": 72, "reason": "D1 CRT: today swept yesterday's high and is trading back below it", "target": c2l}
+        return {"bias": "SELL", "confidence": 72, "reason": f"{tf} CRT: current candle swept the previous candle's high and is trading back below it", "target": c2l}
     return None
 
 
@@ -548,45 +548,50 @@ def _crt_h1(o, h, l, c):
 
 
 def crt_daily_bias(mt5, sym):
-    """Daily bias: D1 Candle Range Theory first (sweep-and-return, breakout continuation, today's sweep), H1 CRT as fallback."""
+    """Candle-science bias: D1 CRT first. If D1 gives no signal -> H4 CRT (same rules) for the next 4 hours. Last resort: H1 CRT."""
     d1 = get_tf_rates(mt5, sym, "D1")
     if d1 is not None:
-        res = _crt_d1(d1[1], d1[2], d1[3], d1[4])
+        res = _crt_d1(d1[1], d1[2], d1[3], d1[4], "D1")
         if res:
+            res["source"] = "D1"
+            return res
+    h4 = get_tf_rates(mt5, sym, "H4")
+    if h4 is not None:
+        res = _crt_d1(h4[1], h4[2], h4[3], h4[4], "H4")
+        if res:
+            res["source"] = "H4"
+            res["reason"] = "D1 no signal; " + res["reason"]
             return res
     h1 = get_tf_rates(mt5, sym, "H1")
     if h1 is None:
-        return {"bias": "NEUTRAL", "confidence": 0, "reason": "not enough D1/H1 candles for CRT"}
-    return _crt_h1(h1[1], h1[2], h1[3], h1[4])
-
-
-def _latest_bias_slot(now):
-    """Id of the most recent bias time that has passed (UTC); before the first time today it is yesterday's last one."""
-    times = sorted(BIAS_TIMES_UTC)
-    passed = [t for t in times if (now.hour, now.minute) >= t]
-    if passed:
-        t = passed[-1]
-        return f"{now:%Y-%m-%d}-{t[0]:02d}:{t[1]:02d}"
-    y = now - timedelta(days=1)
-    t = times[-1]
-    return f"{y:%Y-%m-%d}-{t[0]:02d}:{t[1]:02d}"
+        return {"bias": "NEUTRAL", "confidence": 0, "reason": "not enough D1/H4/H1 candles for CRT", "source": "none"}
+    res = _crt_h1(h1[1], h1[2], h1[3], h1[4])
+    res["source"] = "H1"
+    return res
 
 
 def ensure_daily_bias(mt5, state, force=False):
-    """Recomputes the CRT bias of every symbol when a new bias time (00:00 UTC) has passed. Saves to state."""
-    slot = _latest_bias_slot(datetime.now(timezone.utc))
+    """D1 bias is scanned once a day at 00:00 UTC. A symbol whose D1 gave no signal falls to H4 CRT and is RE-SCANNED
+    every 4 hours (00,04,08,12,16,20 UTC) until the end of that day. Saves to state."""
+    now = datetime.now(timezone.utc)
+    day = f"{now:%Y-%m-%d}"
+    slot = f"{day}-{now.hour // 4 * 4:02d}"
     store = state.setdefault("crt_bias", {})
     for base in BASE_SYMBOLS:
         sym = base + SYMBOL_SUFFIX
-        if not force and (store.get(sym) or {}).get("slot") == slot:
-            continue
+        cur = store.get(sym) or {}
+        if not force:
+            if cur.get("source") == "D1" and cur.get("day") == day:
+                continue  # D1 signal holds all day
+            if cur.get("slot") == slot:
+                continue  # already scanned in this 4-hour block
         try:
             mt5.symbol_select(sym, True)
             res = crt_daily_bias(mt5, sym)
-            bias, why = res["bias"], res["reason"]
-            store[sym] = {"bias": bias, "reason": why, "confidence": res.get("confidence"), "target": res.get("target"), "slot": slot,
-                          "scanned_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")}
-            log_event("INFO", "CRT_BIAS", f"{sym} daily bias {bias or 'NEUTRAL'} ({slot} UTC): {why}")
+            store[sym] = {"bias": res["bias"] or "NEUTRAL", "reason": res["reason"], "confidence": res.get("confidence"),
+                          "target": res.get("target"), "source": res.get("source"), "slot": slot, "day": day,
+                          "scanned_utc": now.strftime("%Y-%m-%d %H:%M:%S")}
+            log_event("INFO", "CRT_BIAS", f"{sym} bias {res['bias']} via {res.get('source')} (block {slot} UTC): {res['reason']}")
         except Exception as exc:
             log_event("WARN", "CRT_BIAS", f"{sym} bias error: {exc}")
     save_state(state)
@@ -990,7 +995,7 @@ def strategy_config():
         "STOCH_TF": STOCH_TF_MODE, "MIN_RR": MIN_RR, "stoch": [STOCH_K, STOCH_D, STOCH_SLOW], "env_period": ENV_PERIOD,
         "chains": STRATEGY_CHAINS, "MAX_OPEN_TRADES": MAX_OPEN_TRADES, "MAX_TRADES_PER_SYMBOL": MAX_TRADES_PER_SYMBOL,
         "SAME_SYMBOL_COOLDOWN_MIN": SAME_SYMBOL_COOLDOWN_MIN, "MIN_SL_POINTS": MIN_SL_POINTS,
-        "BIAS_TIMES_UTC": BIAS_TIMES_UTC, "crt_bias": load_state().get("crt_bias", {}),
+        "BIAS_SCHEDULE": BIAS_RESCAN, "crt_bias": load_state().get("crt_bias", {}),
     }), 200
 
 
@@ -1005,7 +1010,7 @@ def crt_bias_scan():
         if request.args.get("force", "1") != "0":
             mt5 = connect_and_login()
             ensure_daily_bias(mt5, load_state(), force=True)
-        return jsonify({"BIAS_TIMES_UTC": BIAS_TIMES_UTC, "crt_bias": load_state().get("crt_bias", {})}), 200
+        return jsonify({"BIAS_SCHEDULE": BIAS_RESCAN, "crt_bias": load_state().get("crt_bias", {})}), 200
     except Exception as exc:
         return jsonify({"error": str(exc)}), 200
     finally:
