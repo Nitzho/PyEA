@@ -512,18 +512,52 @@ def _tp_candidates(data, direction, price):
 BIAS_TIMES_UTC = [tuple(int(x) for x in t.strip().split(":")) for t in os.environ.get("BIAS_TIMES_UTC", "00:00").split(",") if t.strip()]
 
 
-def crt_daily_bias(highs, lows, closes):
-    """CRT on D1. C1 = range candle, C2 = manipulation candle that sweeps one side of C1 and closes back inside it.
-    C2 swept the HIGH and is back inside -> SELL bias (C3 expected to go down); swept the LOW and back inside -> BUY.
-    Tries the forming day as C2 first (live sweep that has already returned inside), then the last closed day."""
-    for c1, c2 in ((-2, -1), (-3, -2)):  # (range candle, manipulation candle)
-        h1, l1, hi, lo, cl = highs[c1], lows[c1], highs[c2], lows[c2], closes[c2]
-        swept_hi, swept_lo = hi > h1, lo < l1
-        if swept_hi and not swept_lo and l1 <= cl <= h1:
-            return "SELL", f"D1 C2 swept C1 high {h1} and closed back inside (C2 {'forming' if c2 == -1 else 'closed'})"
-        if swept_lo and not swept_hi and l1 <= cl <= h1:
-            return "BUY", f"D1 C2 swept C1 low {l1} and closed back inside (C2 {'forming' if c2 == -1 else 'closed'})"
-    return None, "no CRT sweep-and-return on D1 (neutral: no trades for this symbol)"
+def _crt_d1(o, h, l, c):
+    """Daily Candle Range Theory on D1 (C1 = range candle, C2 = last closed day, C3 = today)."""
+    c1h, c1l = h[-3], l[-3]
+    c2h, c2l, c2c = h[-2], l[-2], c[-2]
+    c3h, c3l, c3c = h[-1], l[-1], c[-1]
+    if c2l < c1l and c1l < c2c <= c1h:
+        return {"bias": "BUY", "confidence": 88, "reason": "D1 CRT: yesterday swept C1 low and closed back inside the range", "target": c1h}
+    if c2h > c1h and c1l <= c2c < c1h:
+        return {"bias": "SELL", "confidence": 88, "reason": "D1 CRT: yesterday swept C1 high and closed back inside the range", "target": c1l}
+    if c2c > c1h:
+        return {"bias": "BUY", "confidence": 78, "reason": "D1 CRT: yesterday closed above C1 high (breakout continuation)", "target": None}
+    if c2c < c1l:
+        return {"bias": "SELL", "confidence": 78, "reason": "D1 CRT: yesterday closed below C1 low (breakout continuation)", "target": None}
+    if c3l < c2l and c3c > c2l:
+        return {"bias": "BUY", "confidence": 72, "reason": "D1 CRT: today swept yesterday's low and is trading back above it", "target": c2h}
+    if c3h > c2h and c3c < c2h:
+        return {"bias": "SELL", "confidence": 72, "reason": "D1 CRT: today swept yesterday's high and is trading back below it", "target": c2l}
+    return None
+
+
+def _crt_h1(o, h, l, c):
+    """H1 fallback, only used when D1 gives no signal: liquidity sweep / range expansion on recent H1 candles."""
+    ref_high, ref_low = max(h[-9:-1]), min(l[-9:-1])
+    ph, pl, pc, po = h[-2], l[-2], c[-2], o[-2]
+    bull = (pl < ref_low or l[-3] < ref_low) and pc > ref_low and pc >= po
+    bear = (ph > ref_high or h[-3] > ref_high) and pc < ref_high and pc <= po
+    net = c[-2] - c[-7]
+    span = sum(h[-15:-1][i] - l[-15:-1][i] for i in range(14)) / 14.0
+    if bull or (net > span * 0.6 and pc > po):
+        return {"bias": "BUY", "confidence": 65, "reason": "D1 no signal; H1 CRT bullish liquidity sweep / range expansion"}
+    if bear or (net < -span * 0.6 and pc < po):
+        return {"bias": "SELL", "confidence": 65, "reason": "D1 no signal; H1 CRT bearish liquidity sweep / range expansion"}
+    return {"bias": "NEUTRAL", "confidence": 50, "reason": "D1 no signal; inside H1 CRT range without clear directional sweep"}
+
+
+def crt_daily_bias(mt5, sym):
+    """Daily bias: D1 Candle Range Theory first (sweep-and-return, breakout continuation, today's sweep), H1 CRT as fallback."""
+    d1 = get_tf_rates(mt5, sym, "D1")
+    if d1 is not None:
+        res = _crt_d1(d1[1], d1[2], d1[3], d1[4])
+        if res:
+            return res
+    h1 = get_tf_rates(mt5, sym, "H1")
+    if h1 is None:
+        return {"bias": "NEUTRAL", "confidence": 0, "reason": "not enough D1/H1 candles for CRT"}
+    return _crt_h1(h1[1], h1[2], h1[3], h1[4])
 
 
 def _latest_bias_slot(now):
@@ -548,12 +582,10 @@ def ensure_daily_bias(mt5, state, force=False):
             continue
         try:
             mt5.symbol_select(sym, True)
-            data = get_tf_rates(mt5, sym, "D1")
-            if data is None:
-                continue
-            _, _, h, l, c = data
-            bias, why = crt_daily_bias(h, l, c)
-            store[sym] = {"bias": bias or "NEUTRAL", "reason": why, "slot": slot}  # NEUTRAL blocks trades (any real bias != NEUTRAL)
+            res = crt_daily_bias(mt5, sym)
+            bias, why = res["bias"], res["reason"]
+            store[sym] = {"bias": bias, "reason": why, "confidence": res.get("confidence"), "target": res.get("target"), "slot": slot,
+                          "scanned_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")}
             log_event("INFO", "CRT_BIAS", f"{sym} daily bias {bias or 'NEUTRAL'} ({slot} UTC): {why}")
         except Exception as exc:
             log_event("WARN", "CRT_BIAS", f"{sym} bias error: {exc}")
@@ -963,6 +995,7 @@ def strategy_config():
 
 
 @app.route("/crt-bias-scan", methods=["GET"])
+@app.route("/force-crt-scan", methods=["GET"])
 def crt_bias_scan():
     """Forces a CRT daily-bias scan now and stamps it as today's 00:00 UTC bias (trading then uses it). ?force=0 only shows."""
     if not is_authorized():
