@@ -509,7 +509,7 @@ def _tp_candidates(data, direction, price):
 
 
 # ---- Step 1: daily bias with CRT (Candle Range Theory), computed at 00:00 UTC (then every 4h for symbols with no D1 signal) --------
-BIAS_RESCAN = "D1 daily at 00:00 UTC; symbols without a D1 signal re-scan on H4 CRT every 4 hours (00,04,08,12,16,20 UTC)"
+BIAS_RESCAN = "D1 daily at 00:00 UTC; symbols without a D1 signal re-scan on H4 CRT every 4 hours (00,04,08,12,16,20 UTC); H1-based bias re-scans hourly"
 
 
 def _crt_d1(o, h, l, c, tf="D1"):
@@ -572,7 +572,7 @@ def crt_daily_bias(mt5, sym):
 
 def ensure_daily_bias(mt5, state, force=False):
     """D1 bias is scanned once a day at 00:00 UTC. A symbol whose D1 gave no signal falls to H4 CRT and is RE-SCANNED
-    every 4 hours (00,04,08,12,16,20 UTC) until the end of that day. Saves to state."""
+    every 4 hours (00,04,08,12,16,20 UTC) until the end of that day; a symbol on the H1 fallback is re-scanned every hour. Saves to state."""
     now = datetime.now(timezone.utc)
     day = f"{now:%Y-%m-%d}"
     slot = f"{day}-{now.hour // 4 * 4:02d}"
@@ -583,13 +583,16 @@ def ensure_daily_bias(mt5, state, force=False):
         if not force:
             if cur.get("source") == "D1" and cur.get("day") == day:
                 continue  # D1 signal holds all day
-            if cur.get("slot") == slot:
+            if cur.get("source") == "H1":
+                if cur.get("hour_slot") == f"{day}-{now.hour:02d}":
+                    continue  # H1-based bias: re-scanned every hour
+            elif cur.get("slot") == slot:
                 continue  # already scanned in this 4-hour block
         try:
             mt5.symbol_select(sym, True)
             res = crt_daily_bias(mt5, sym)
             store[sym] = {"bias": res["bias"] or "NEUTRAL", "reason": res["reason"], "confidence": res.get("confidence"),
-                          "target": res.get("target"), "source": res.get("source"), "slot": slot, "day": day,
+                          "target": res.get("target"), "source": res.get("source"), "slot": slot, "hour_slot": f"{day}-{now.hour:02d}", "day": day,
                           "scanned_utc": now.strftime("%Y-%m-%d %H:%M:%S")}
             log_event("INFO", "CRT_BIAS", f"{sym} bias {res['bias']} via {res.get('source')} (block {slot} UTC): {res['reason']}")
         except Exception as exc:
@@ -642,6 +645,13 @@ def evaluate_chain(mt5, broker_symbol, chain, sym_info, cache, day_bias=None):
         px, is_ltf = c2[-1], k == len(tfs) - 1
         zone = next((z for z in find_fvgs(t2, o2, h2, l2, c2, bias)
                      if _overlaps(z, prev) and (not is_ltf or z["low"] <= px <= z["high"])), None)
+        if not zone and is_ltf and prev["low"] <= px <= prev["high"]:
+            # Fallback: no LTF FVG, but the LTF Stoch follows the HTF direction with Env readiness (both lines beyond the band).
+            lst = stoch_state(h2[:-1], l2[:-1], c2[:-1])
+            if lst and lst["bias"] == bias and lst["readiness"] == "STRONG":
+                ext = min(l2[-13:-1]) if bias == "BUY" else max(h2[-13:-1])  # extreme of the last 12 closed LTF candles
+                zone = {"low": ext, "high": ext, "ext": ext, "t": f"stoch-{t2[-2]}"}
+                rep["fallback"] = f"no {tf} FVG; {tf} Stoch {bias} with STRONG Env readiness"
         if not zone:
             rep["reason"] = f"no {tf} {'entry ' if is_ltf else ''}FVG {'with price inside, ' if is_ltf else ''}overlapping the {tfs[k - 1]} zone"
             return None, rep
@@ -662,7 +672,7 @@ def evaluate_chain(mt5, broker_symbol, chain, sym_info, cache, day_bias=None):
     setup = {
         "action": bias, "entry": entry, "sl": sl, "tp": tp, "rr": round(abs(tp - entry) / risk, 2),
         "chain": chain["name"], "special": chain["special"], "risk_pct": chain["risk"], "readiness": st["readiness"],
-        "htf_zone": rep["htf_poi"], "ltf_zone": {"tf": tfs[-1], "low": ltf_zone["low"], "high": ltf_zone["high"]},
+        "htf_zone": rep["htf_poi"], "ltf_zone": {"tf": tfs[-1], "low": ltf_zone["low"], "high": ltf_zone["high"]}, "fallback": rep.get("fallback"),
         "key": f"{broker_symbol}|{bias}|{chain['name']}|{poi['t']}|{ltf_zone['t']}",
     }
     rep["setup"] = setup
