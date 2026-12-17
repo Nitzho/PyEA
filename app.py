@@ -41,8 +41,6 @@ def _env_float(name, default):
         return float(default)
 
 
-TRADE_START = time(int(_env_float("TRADE_START_HOUR", 6)), 0)
-TRADE_END = time(int(_env_float("TRADE_END_HOUR", 18)), 0)
 # --- Railway variables (all optional; defaults shown) ---
 # RISK_NORMAL_PCT=40   % of equity risked per trade on the normal pairs 1D-4H, 4H-30M, 1H-15M
 # RISK_SPECIAL_PCT=50  % of equity risked per trade on the special 1D-4H-30M alignment
@@ -50,28 +48,13 @@ TRADE_END = time(int(_env_float("TRADE_END_HOUR", 18)), 0)
 # STOCH_TF=HTF         timeframe the Stochastic is read on: HTF (first TF of the chain) or LTF
 # MIN_RR=1.0           minimum reward:risk for the HTF take-profit
 # No trade-count limits (unlimited). SAME_SYMBOL_COOLDOWN_MIN=30 (0 = off) only spaces out new trades on one symbol.
-SAME_SYMBOL_COOLDOWN_MIN = _env_float("SAME_SYMBOL_COOLDOWN_MIN", 30)  # min minutes between new trades on one symbol
 
 # Strategy parameters (fixed by the strategy spec)
 STOCH_K, STOCH_D, STOCH_SLOW = 21, 3, 3
 ENV_PERIOD = 14
-ENV_DEVIATION_PCT = _env_float("ENV_DEVIATION_PCT", 0.1)
-RISK_NORMAL_PCT = _env_float("RISK_NORMAL_PCT", 40)
-RISK_SPECIAL_PCT = _env_float("RISK_SPECIAL_PCT", 50)
-STOCH_TF_MODE = os.environ.get("STOCH_TF", "HTF").strip().upper()
-MIN_RR = _env_float("MIN_RR", 1.0)
-FETCH_BARS = 300
-SLTP_BUFFER_POINTS = 10
 # HTF = POI (FVG) + take profit, LTF = entry + stop loss. Special chain is checked first.
-STRATEGY_CHAINS = [
-    {"name": "1D-4H-30M", "tfs": ["D1", "H4", "M30"], "risk": RISK_SPECIAL_PCT, "special": True},
-    {"name": "1D-4H", "tfs": ["D1", "H4"], "risk": RISK_NORMAL_PCT, "special": False},
-    {"name": "4H-30M", "tfs": ["H4", "M30"], "risk": RISK_NORMAL_PCT, "special": False},
-    {"name": "1H-15M", "tfs": ["H1", "M15"], "risk": RISK_NORMAL_PCT, "special": False},
-]
 MIN_SL_POINTS = {"XAUUSD": 300, "BTCUSD": 15000, "EURUSD": 50, "GBPUSD": 50, "AUDUSD": 50}  # minimum stop distance (points)
 # TEMPORARY live test: set TEST_ALL_HOURS=1 to trade 24/7 (incl. weekends). Remove the variable to restore the 06-18 UTC Mon-Fri window.
-TEST_ALL_HOURS = os.environ.get("TEST_ALL_HOURS", "").strip().lower() in ("1", "true", "yes")
 
 # Login details come only from Railway variables. No defaults live in the code.
 MISSING_ENV = [n for n in ("MT5_ACCOUNT_ID", "MT5_PASSWORD", "MT5_SERVER", "API_SECRET") if not os.environ.get(n, "").strip()]
@@ -294,14 +277,9 @@ def log_trade_to_console(symbol, action, entry, sl, tp, rationale):
 
 
 # --- PERSISTENT STATE ---
-def default_state():
-    return {"traded_setups": {}, "last_scan": None, "crt_bias": {}}
 
 
 
-def is_market_open():
-    """Trading hours removed: the strategy may scan and trade at any time (the broker rejects orders while closed)."""
-    return True
 
 
 
@@ -362,15 +340,6 @@ def get_open_ea_positions(mt5, broker_symbol=None):
     return [pos for pos in positions if pos.magic == MAGIC_NUMBER]
 
 
-def has_open_position(mt5, broker_symbol):
-    """True when the newest open EA trade on this symbol opened less than SAME_SYMBOL_COOLDOWN_MIN minutes ago.
-    There is no cap on the number of trades."""
-    positions = get_open_ea_positions(mt5, broker_symbol)
-    if positions and SAME_SYMBOL_COOLDOWN_MIN > 0:
-        newest = max(float(getattr(p, "time", 0) or 0) for p in positions)
-        if newest and time_module.time() - newest < SAME_SYMBOL_COOLDOWN_MIN * 60:
-            return True
-    return False
 
 
 # --- ORDER EXECUTION & MODIFICATION ---
@@ -390,9 +359,41 @@ def unpack_candles(rates):
 
 
 # ===================================================================================================
-#  THE ONLY STRATEGY: Stochastic(21,3,3) bias + Envelope(14) readiness + HTF/LTF Fair Value Gaps
+#  THE ONLY STRATEGY: XAUUSD multi-timeframe FVG + Stochastic(21,3,3) + Envelope(14) + swings(w=3) + 1D weekly bias
+#  Startup: 5.00-lot starter trade on the lowest-spread pair -> closes at >= +0.01c net -> then the normal strategy.
 # ===================================================================================================
-TF_NAMES = ("D1", "H4", "H1", "M30", "M15")
+XAU_BASE = "XAUUSD"
+UTC_OFFSET_H = _env_float("TRADE_UTC_OFFSET_HOURS", 1)   # your local time = UTC + this (default UTC+1)
+WINDOW_START_H, WINDOW_END_H = 6, 18                     # trade only 06:00-17:59 LOCAL time
+BASE_RISK_PCT = _env_float("BASE_RISK_PCT", 15)          # base_risk_pct (solo trades use min(15, base_risk_pct))
+SOLO_RISK_CAP_PCT = 15.0
+FIXED_SL_C = 5.0                                         # fixed risk (account cents) for the single zone re-entry
+MAX_OPEN_POSITIONS = 150
+MAX_SOLO_POSITIONS = 5
+STARTER_LOTS = 5.0
+STARTER_TARGET_C = 0.01
+STARTER_MAX_MINUTES = _env_float("STARTER_MAX_MINUTES", 120)  # safety: force-close the starter if it never reaches +0.01c
+SWING_W = 3
+TF_SECS = {"M5": 300, "M15": 900, "M30": 1800, "H1": 3600, "H4": 14400, "D1": 86400}
+TF_BARS = {"M5": 1100, "M15": 400, "M30": 500, "H1": 300, "H4": 300, "D1": 300}
+FVG_DAYS = {"HTF": 7, "MTF": 5, "LTF": 3}
+# tfs = (HTF, [MTF,] LTF). Entry + SL on the LTF, TP on the HTF/LTF swing. trail / max_rr / weekly per the spec.
+XAU_CHAINS = [
+    {"name": "4H-30M", "tfs": ("H4", "M30"), "trail": False, "max_rr": None, "weekly": False},
+    {"name": "1H-15M", "tfs": ("H1", "M15"), "trail": False, "max_rr": None, "weekly": False},
+    {"name": "30M-5M", "tfs": ("M30", "M5"), "trail": False, "max_rr": None, "weekly": False},
+    {"name": "1D-4H-30M", "tfs": ("D1", "H4", "M30"), "trail": True, "max_rr": None, "weekly": True},
+    {"name": "4H-30M-15M", "tfs": ("H4", "M30", "M15"), "trail": False, "max_rr": 1.0, "weekly": False},
+]
+
+
+def local_now():
+    return datetime.now(timezone.utc) + timedelta(hours=UTC_OFFSET_H)
+
+
+def is_market_open():
+    """True inside the active trade window 06:00-17:59 in YOUR local time (UTC + TRADE_UTC_OFFSET_HOURS)."""
+    return WINDOW_START_H <= local_now().hour < WINDOW_END_H
 
 
 def tf_const(mt5, name):
@@ -400,8 +401,9 @@ def tf_const(mt5, name):
 
 
 def get_tf_rates(mt5, broker_symbol, tf_name):
-    """Closed + forming bars for one timeframe. Asks for FETCH_BARS and steps down if the broker has less."""
-    for count in (FETCH_BARS, 200, 120, 80):
+    """All bars the strategy needs for one timeframe; steps down if the broker has fewer."""
+    want = TF_BARS[tf_name]
+    for count in (want, int(want * 0.7), 150, 80):
         try:
             rates = mt5.copy_rates_from_pos(broker_symbol, tf_const(mt5, tf_name), 0, count)
         except Exception:
@@ -411,7 +413,11 @@ def get_tf_rates(mt5, broker_symbol, tf_name):
     return None
 
 
-# ---- Indicators -------------------------------------------------------------------------------------
+def _closed(data):
+    return tuple(x[:-1] for x in data)  # drop the still-forming bar: every rule uses closed bars only (causal)
+
+
+# ---- Indicators ---------------------------------------------------------------------------------------
 def _sma_series(vals, n):
     out = [None] * len(vals)
     for i in range(n - 1, len(vals)):
@@ -421,406 +427,569 @@ def _sma_series(vals, n):
     return out
 
 
-def stochastic(highs, lows, closes, k=STOCH_K, d=STOCH_D, slowing=STOCH_SLOW):
-    """MT5 Stochastic(k, d, slowing), Low/High, simple MA. Returns (main %K, signal %D) series, None-padded."""
+def stochastic(highs, lows, closes, k=STOCH_K, slowing=STOCH_SLOW):
+    """main_line = SMA(100*(close-ll)/(hh-ll), 3) with ll/hh = rolling min(low)/max(high) over 21."""
     raw = [None] * len(closes)
     for i in range(k - 1, len(closes)):
         hh, ll = max(highs[i - k + 1:i + 1]), min(lows[i - k + 1:i + 1])
         raw[i] = 100.0 * (closes[i] - ll) / (hh - ll) if hh > ll else 50.0
-    main = _sma_series(raw, slowing)
-    return main, _sma_series(main, d)
+    return _sma_series(raw, slowing)
 
 
-def stoch_state(highs, lows, closes):
-    """Direction bias from the last CLOSED bar (arrays here exclude the forming bar):
-    Red (%D) above Green (%K) -> SELL, Green above Red -> BUY. Env(14) is applied on the %K series."""
-    main, sig = stochastic(highs, lows, closes)
-    ma = _sma_series(main, ENV_PERIOD)
-    if main[-1] is None or sig[-1] is None or ma[-1] is None:
+def stoch_env(h, l, c):
+    """Returns dict(main, slope, env_mid, env_slope, strong_buy, strong_sell) on the last closed bar, or None."""
+    main = stochastic(h, l, c)
+    mid = _sma_series(main, ENV_PERIOD)  # Envelope(14) on the Stochastic series
+    if len(main) < 4 or main[-1] is None or main[-3] is None or mid[-1] is None or mid[-3] is None:
         return None
-    m, s = main[-1], sig[-1]
-    upper, lower = ma[-1] * (1 + ENV_DEVIATION_PCT / 100.0), ma[-1] * (1 - ENV_DEVIATION_PCT / 100.0)
-    bias, strong = None, False
-    if s > m + 1e-9:
-        bias, strong = "SELL", (m >= upper and s >= upper)
-    elif m > s + 1e-9:
-        bias, strong = "BUY", (m <= lower and s <= lower)
-    return {"bias": bias, "main": round(m, 2), "signal": round(s, 2), "env_upper": round(upper, 2), "env_lower": round(lower, 2),
-            "readiness": "STRONG" if strong else "NORMAL"}
+    env_slope = mid[-1] - mid[-3]
+    return {"main": main[-1], "slope": main[-1] - main[-3], "env_mid": mid[-1], "env_slope": env_slope,
+            "strong_buy": mid[-1] * 1.001 < main[-1] and env_slope > 0,
+            "strong_sell": mid[-1] * 0.999 > main[-1] and env_slope < 0}
 
 
-# ---- Fair Value Gaps ---------------------------------------------------------------------------------
-def find_fvgs(times, opens, highs, lows, closes, direction, max_age=80):
-    """Unmitigated 3-candle FVGs of `direction` (BUY = bullish, SELL = bearish), newest first.
-    Arrays end with the still-forming bar; only closed bars form/mitigate zones."""
-    last = len(closes) - 2
-    zones = []
-    for m in range(last - 1, max(1, last - max_age), -1):  # m = middle candle, m+1 must be closed
-        if direction == "BUY" and lows[m + 1] > highs[m - 1]:
-            lo, hi, ext = highs[m - 1], lows[m + 1], min(lows[m - 1:m + 2])
-            if any(closes[x] < lo for x in range(m + 2, last + 1)):
-                continue
-        elif direction == "SELL" and highs[m + 1] < lows[m - 1]:
-            lo, hi, ext = highs[m + 1], lows[m - 1], max(highs[m - 1:m + 2])
-            if any(closes[x] > hi for x in range(m + 2, last + 1)):
-                continue
-        else:
+# ---- FVG, swings, weekly bias -------------------------------------------------------------------------
+def fvg_zones(t, h, l, direction, days):
+    """3-candle FVGs of `direction` formed within `days` days of the last closed bar, newest first.
+    Bullish: high[i-2] < low[i] -> [high[i-2], low[i]]. Bearish: low[i-2] > high[i] -> [high[i], low[i-2]]."""
+    cutoff = t[-1] - days * 86400
+    out = []
+    for i in range(len(t) - 1, 1, -1):
+        if t[i] < cutoff:
+            break
+        if direction == "BUY" and h[i - 2] < l[i]:
+            out.append({"low": h[i - 2], "high": l[i], "t": t[i]})
+        elif direction == "SELL" and l[i - 2] > h[i]:
+            out.append({"low": h[i], "high": l[i - 2], "t": t[i]})
+    return out
+
+
+def swings(h, l, w=SWING_W):
+    """Confirmed fractal highs/lows over 2w+1 bars (a swing is only known w bars later, so no future bars are used)."""
+    hi, lo = [], []
+    for j in range(w, len(h) - w):
+        if h[j] >= max(h[j - w:j]) and h[j] > max(h[j + 1:j + w + 1]):
+            hi.append((j, h[j]))
+        if l[j] <= min(l[j - w:j]) and l[j] < min(l[j + 1:j + w + 1]):
+            lo.append((j, l[j]))
+    return hi, lo
+
+
+def get_1d_week_bias(t, o, h, l, c):
+    """Weekly bias from the two most recent COMPLETED weeks of D1 candles (w2 = earlier, w1 = latest)."""
+    weeks, order = {}, []
+    cur = datetime.now(timezone.utc).isocalendar()[:2]
+    for i in range(len(t)):
+        key = datetime.fromtimestamp(t[i], timezone.utc).isocalendar()[:2]
+        if key == cur:
             continue
-        zones.append({"low": lo, "high": hi, "ext": ext, "t": times[m]})
-    return zones
+        if key not in weeks:
+            weeks[key] = {"o": o[i], "h": h[i], "l": l[i], "c": c[i]}
+            order.append(key)
+        else:
+            w = weeks[key]
+            w["h"], w["l"], w["c"] = max(w["h"], h[i]), min(w["l"], l[i]), c[i]
+    if len(order) < 2:
+        return None
+    w2, w1 = weeks[order[-2]], weeks[order[-1]]
+    if w1["l"] < w2["l"] and w1["c"] > w2["l"]:
+        return "BUY"
+    if w1["h"] > w2["h"] and w1["c"] < w2["h"]:
+        return "SELL"
+    if w1["c"] > w2["h"]:
+        return "BUY"
+    if w1["c"] < w2["l"]:
+        return "SELL"
+    return "BUY" if w1["c"] > w1["o"] else "SELL"
 
 
-def _overlaps(a, b):
-    return a["low"] <= b["high"] and a["high"] >= b["low"]
-
-
-def _tp_candidates(data, direction, price):
-    """HTF take-profit candidates, nearest first: opposing HTF FVG edge beyond price, then the HTF 24-bar extreme."""
-    t, o, h, l, c = data
-    if direction == "BUY":
-        c1 = [z["low"] for z in find_fvgs(t, o, h, l, c, "SELL") if z["low"] > price] + [max(h[-25:-1])]
-        return sorted(x for x in c1 if x > price)
-    c1 = [z["high"] for z in find_fvgs(t, o, h, l, c, "BUY") if z["high"] < price] + [min(l[-25:-1])]
-    return sorted((x for x in c1 if x < price), reverse=True)
-
-
-# ---- Step 1: daily bias with CRT (Candle Range Theory), computed at 00:00 UTC (then every 4h for symbols with no D1 signal) --------
-BIAS_RESCAN = "D1 daily at 00:00 UTC; symbols without a D1 signal re-scan on H4 CRT every 4 hours (00,04,08,12,16,20 UTC); H1-based bias re-scans hourly"
-
-
-def _crt_d1(o, h, l, c, tf="D1"):
-    """Candle Range Theory (C1 = range candle, C2 = last closed candle, C3 = current). Used on D1 first, then H4."""
-    c1h, c1l = h[-3], l[-3]
-    c2h, c2l, c2c = h[-2], l[-2], c[-2]
-    c3h, c3l, c3c = h[-1], l[-1], c[-1]
-    if c2l < c1l and c1l < c2c <= c1h:
-        return {"bias": "BUY", "confidence": 88, "reason": f"{tf} CRT: last closed candle swept C1 low and closed back inside the range", "target": c1h}
-    if c2h > c1h and c1l <= c2c < c1h:
-        return {"bias": "SELL", "confidence": 88, "reason": f"{tf} CRT: last closed candle swept C1 high and closed back inside the range", "target": c1l}
-    if c2c > c1h:
-        return {"bias": "BUY", "confidence": 78, "reason": f"{tf} CRT: last closed candle closed above C1 high (breakout continuation)", "target": None}
-    if c2c < c1l:
-        return {"bias": "SELL", "confidence": 78, "reason": f"{tf} CRT: last closed candle closed below C1 low (breakout continuation)", "target": None}
-    if c3l < c2l and c3c > c2l:
-        return {"bias": "BUY", "confidence": 72, "reason": f"{tf} CRT: current candle swept the previous candle's low and is trading back above it", "target": c2h}
-    if c3h > c2h and c3c < c2h:
-        return {"bias": "SELL", "confidence": 72, "reason": f"{tf} CRT: current candle swept the previous candle's high and is trading back below it", "target": c2l}
-    return None
-
-
-def _crt_h1(o, h, l, c):
-    """H1 fallback, only used when D1 gives no signal: liquidity sweep / range expansion on recent H1 candles."""
-    ref_high, ref_low = max(h[-9:-1]), min(l[-9:-1])
-    ph, pl, pc, po = h[-2], l[-2], c[-2], o[-2]
-    bull = (pl < ref_low or l[-3] < ref_low) and pc > ref_low and pc >= po
-    bear = (ph > ref_high or h[-3] > ref_high) and pc < ref_high and pc <= po
-    net = c[-2] - c[-7]
-    span = sum(h[-15:-1][i] - l[-15:-1][i] for i in range(14)) / 14.0
-    if bull or (net > span * 0.6 and pc > po):
-        return {"bias": "BUY", "confidence": 65, "reason": "D1 no signal; H1 CRT bullish liquidity sweep / range expansion"}
-    if bear or (net < -span * 0.6 and pc < po):
-        return {"bias": "SELL", "confidence": 65, "reason": "D1 no signal; H1 CRT bearish liquidity sweep / range expansion"}
-    return {"bias": "NEUTRAL", "confidence": 50, "reason": "D1 no signal; inside H1 CRT range without clear directional sweep"}
-
-
-def crt_daily_bias(mt5, sym):
-    """Candle-science bias: D1 CRT first. If D1 gives no signal -> H4 CRT (same rules) for the next 4 hours. Last resort: H1 CRT."""
-    d1 = get_tf_rates(mt5, sym, "D1")
-    if d1 is not None:
-        res = _crt_d1(d1[1], d1[2], d1[3], d1[4], "D1")
-        if res:
-            res["source"] = "D1"
-            return res
-    h4 = get_tf_rates(mt5, sym, "H4")
-    if h4 is not None:
-        res = _crt_d1(h4[1], h4[2], h4[3], h4[4], "H4")
-        if res:
-            res["source"] = "H4"
-            res["reason"] = "D1 no signal; " + res["reason"]
-            return res
-    h1 = get_tf_rates(mt5, sym, "H1")
-    if h1 is None:
-        return {"bias": "NEUTRAL", "confidence": 0, "reason": "not enough D1/H4/H1 candles for CRT", "source": "none"}
-    res = _crt_h1(h1[1], h1[2], h1[3], h1[4])
-    res["source"] = "H1"
-    return res
-
-
-def ensure_daily_bias(mt5, state, force=False):
-    """D1 bias is scanned once a day at 00:00 UTC. A symbol whose D1 gave no signal falls to H4 CRT and is RE-SCANNED
-    every 4 hours (00,04,08,12,16,20 UTC) until the end of that day; a symbol on the H1 fallback is re-scanned every hour. Saves to state."""
-    now = datetime.now(timezone.utc)
-    day = f"{now:%Y-%m-%d}"
-    slot = f"{day}-{now.hour // 4 * 4:02d}"
-    store = state.setdefault("crt_bias", {})
-    for base in BASE_SYMBOLS:
-        sym = base + SYMBOL_SUFFIX
-        cur = store.get(sym) or {}
-        if not force:
-            if cur.get("source") == "D1" and cur.get("day") == day:
-                continue  # D1 signal holds all day
-            if cur.get("source") == "H1":
-                if cur.get("hour_slot") == f"{day}-{now.hour:02d}":
-                    continue  # H1-based bias: re-scanned every hour
-            elif cur.get("slot") == slot:
-                continue  # already scanned in this 4-hour block
-        try:
-            mt5.symbol_select(sym, True)
-            res = crt_daily_bias(mt5, sym)
-            store[sym] = {"bias": res["bias"] or "NEUTRAL", "reason": res["reason"], "confidence": res.get("confidence"),
-                          "target": res.get("target"), "source": res.get("source"), "slot": slot, "hour_slot": f"{day}-{now.hour:02d}", "day": day,
-                          "scanned_utc": now.strftime("%Y-%m-%d %H:%M:%S")}
-            log_event("INFO", "CRT_BIAS", f"{sym} bias {res['bias']} via {res.get('source')} (block {slot} UTC): {res['reason']}")
-        except Exception as exc:
-            log_event("WARN", "CRT_BIAS", f"{sym} bias error: {exc}")
-    save_state(state)
-
-
-def stored_day_bias(sym):
-    return ((load_state().get("crt_bias") or {}).get(sym) or {}).get("bias")
-
-
-# ---- Strategy chain evaluation ------------------------------------------------------------------------
-def evaluate_chain(mt5, broker_symbol, chain, sym_info, cache, day_bias=None):
-    """One timeframe chain. Returns (setup or None, report). tfs[0] = HTF (POI + TP), tfs[-1] = LTF (entry + SL).
-    For the special 1D-4H-30M chain the H4 FVG must also sit inside the D1 POI and the M30 FVG inside the H4 FVG."""
+# ---- Signal chains ------------------------------------------------------------------------------------
+def evaluate_chain(mt5, sym, chain, sym_info, tick, cache):
+    """One chain. Returns (setup or None, report). HTF/MTF/LTF FVGs of the trade direction must all overlap the entry bar
+    (HTF FVG <= 7d old, MTF <= 5d, LTF <= 3d) with stoch_slope > 0 (buy) / < 0 (sell) on the entry (LTF) timeframe."""
     tfs = chain["tfs"]
-    rep = {"chain": chain["name"], "risk_pct": chain["risk"], "bias": None, "reason": None}
+    htf, ltf = tfs[0], tfs[-1]
+    mtf = tfs[1] if len(tfs) == 3 else None
+    rep = {"chain": chain["name"], "bias": None, "reason": None}
     for tf in tfs:
         if tf not in cache:
-            cache[tf] = get_tf_rates(mt5, broker_symbol, tf)
+            d = get_tf_rates(mt5, sym, tf)
+            cache[tf] = _closed(d) if d is not None else None
         if cache[tf] is None:
             rep["reason"] = f"not enough {tf} bars"
             return None, rep
-    stoch_tf = tfs[0] if STOCH_TF_MODE != "LTF" else tfs[-1]
-    t, o, h, l, c = cache[stoch_tf]
-    st = stoch_state(h[:-1], l[:-1], c[:-1])
-    if not st:
-        rep["reason"] = f"not enough {stoch_tf} bars for Stoch/Env"
+    t, o, h, l, c = cache[ltf]
+    se = stoch_env(h, l, c)
+    if not se:
+        rep["reason"] = f"not enough {ltf} bars for Stoch/Env"
         return None, rep
-    rep.update({"stoch_tf": stoch_tf, **st})
-    bias = st["bias"]
-    if bias is None:
-        rep["reason"] = "Stochastic %K and %D equal - no bias"
+    rep.update({"main": round(se["main"], 2), "slope": round(se["slope"], 2)})
+    if se["slope"] == 0:
+        rep["reason"] = "stoch_slope is 0"
         return None, rep
-    rep["crt_day_bias"] = day_bias
-    if day_bias is not None and bias != day_bias:
-        rep["reason"] = f"Stoch bias {bias} conflicts with CRT daily bias {day_bias}"
-        return None, rep
-
-    t, o, h, l, c = cache[tfs[0]]
-    price = c[-1]
-    poi = next((z for z in find_fvgs(t, o, h, l, c, bias) if z["low"] <= price <= z["high"]), None)
-    if not poi:
-        rep["reason"] = f"no unmitigated {'bullish' if bias == 'BUY' else 'bearish'} {tfs[0]} FVG containing price"
-        return None, rep
-    rep["htf_poi"] = {"tf": tfs[0], "low": poi["low"], "high": poi["high"]}
-    prev, zone = poi, poi
-    for k, tf in enumerate(tfs[1:], 1):
-        t2, o2, h2, l2, c2 = cache[tf]
-        px, is_ltf = c2[-1], k == len(tfs) - 1
-        zone = next((z for z in find_fvgs(t2, o2, h2, l2, c2, bias)
-                     if _overlaps(z, prev) and (not is_ltf or z["low"] <= px <= z["high"])), None)
-        if not zone and is_ltf and prev["low"] <= px <= prev["high"]:
-            # Fallback: no LTF FVG, but the LTF Stoch follows the HTF direction with Env readiness (both lines beyond the band).
-            lst = stoch_state(h2[:-1], l2[:-1], c2[:-1])
-            if lst and lst["bias"] == bias and lst["readiness"] == "STRONG":
-                ext = min(l2[-4:-1]) if bias == "BUY" else max(h2[-4:-1])  # back of the last 3 closed LTF candles
-                zone = {"low": ext, "high": ext, "ext": ext, "t": f"stoch-{t2[-2]}"}
-                rep["fallback"] = f"no {tf} FVG; {tf} Stoch {bias} with STRONG Env readiness"
-        if not zone:
-            rep["reason"] = f"no {tf} {'entry ' if is_ltf else ''}FVG {'with price inside, ' if is_ltf else ''}overlapping the {tfs[k - 1]} zone"
+    direction = "BUY" if se["slope"] > 0 else "SELL"
+    rep["bias"] = direction
+    if chain["weekly"]:
+        wb = get_1d_week_bias(*cache["D1"]) if cache.get("D1") else None
+        rep["week_bias"] = wb
+        if wb != direction:
+            rep["reason"] = f"1D weekly bias {wb} does not match {direction}"
             return None, rep
-        prev = zone
-    ltf_zone = zone
-    point = float(getattr(sym_info, "point", 0) or 0)
-    buf = SLTP_BUFFER_POINTS * point
-    sl = ltf_zone["ext"] - buf if bias == "BUY" else ltf_zone["ext"] + buf
-    entry = cache[tfs[-1]][4][-1]
-    risk = abs(entry - sl)
-    if risk <= 0:
-        rep["reason"] = "zero stop distance"
+    bar_lo, bar_hi = l[-1], h[-1]
+    zones = {}
+    for role, tf in (("HTF", htf), ("MTF", mtf), ("LTF", ltf)):
+        if tf is None:
+            continue
+        tt, _o, hh, ll, _c = cache[tf]
+        z = next((z for z in fvg_zones(tt, hh, ll, direction, FVG_DAYS[role]) if z["low"] <= bar_hi and z["high"] >= bar_lo), None)
+        if not z:
+            rep["reason"] = f"no {direction} {tf} FVG ({FVG_DAYS[role]}d) overlapping the entry bar"
+            return None, rep
+        zones[role] = {"tf": tf, **z}
+    hse = stoch_env(cache[htf][2], cache[htf][3], cache[htf][4])
+    ht_strong = bool(hse and (hse["strong_buy"] if direction == "BUY" else hse["strong_sell"]))
+    rep["ht_strong"] = ht_strong
+    entry = float(tick.ask) if direction == "BUY" else float(tick.bid)
+    ltf_hi, ltf_lo = swings(h, l)
+    hth, htl = swings(cache[htf][2], cache[htf][3])
+    if direction == "BUY":
+        sl_c = [p for _, p in ltf_lo if p < entry]
+        sl = sl_c[-1] if sl_c else bar_lo * 0.999
+        src = hth if ht_strong else ltf_hi
+        tp_c = [p for _, p in src if p > entry]
+        tp = min(tp_c) if tp_c else None
+        ok = tp is not None and sl < entry < tp
+    else:
+        sl_c = [p for _, p in ltf_hi if p > entry]
+        sl = sl_c[-1] if sl_c else bar_hi * 1.001
+        src = htl if ht_strong else ltf_lo
+        tp_c = [p for _, p in src if p < entry]
+        tp = max(tp_c) if tp_c else None
+        ok = tp is not None and tp < entry < sl
+    if not ok:
+        rep["reason"] = "no valid swing TP/SL (need sl < entry < tp for buy, tp < entry < sl for sell)"
         return None, rep
-    tp = next((x for x in _tp_candidates(cache[tfs[0]], bias, entry) if abs(x - entry) / risk >= MIN_RR), None)
-    if tp is None:
-        rep["reason"] = f"no {tfs[0]} take-profit target with reward:risk >= {MIN_RR}"
+    r_dist = abs(entry - sl)
+    ok_sl, why = min_sl_check(sym_info, sym, entry, sl)
+    if not ok_sl:
+        rep["reason"] = why
         return None, rep
-    setup = {
-        "action": bias, "entry": entry, "sl": sl, "tp": tp, "rr": round(abs(tp - entry) / risk, 2),
-        "chain": chain["name"], "special": chain["special"], "risk_pct": chain["risk"], "readiness": st["readiness"],
-        "htf_zone": rep["htf_poi"], "ltf_zone": {"tf": tfs[-1], "low": ltf_zone["low"], "high": ltf_zone["high"]}, "fallback": rep.get("fallback"),
-        "key": f"{broker_symbol}|{bias}|{chain['name']}|{poi['t']}|{ltf_zone['t']}",
-    }
+    if chain["max_rr"] is not None and abs(tp - entry) > chain["max_rr"] * r_dist:
+        tp = entry + chain["max_rr"] * r_dist if direction == "BUY" else entry - chain["max_rr"] * r_dist
+    setup = {"action": direction, "entry": entry, "sl": sl, "tp": tp, "r_dist": r_dist, "rr": round(abs(tp - entry) / r_dist, 2),
+             "chain": chain["name"], "trail": chain["trail"], "ht_strong": ht_strong, "ltf": ltf, "zones": zones,
+             "zkey": f"{sym}|{chain['name']}|{direction}|{zones['HTF']['t']}|{zones['LTF']['t']}"}
     rep["setup"] = setup
     return setup, rep
 
 
-def scan_symbol(mt5, broker_symbol, day_bias=None):
-    """Runs the chains (special 1D-4H-30M first, then 1D-4H, 4H-30M, 1H-15M). First chain with a setup wins."""
-    sym_info = mt5.symbol_info(broker_symbol)
-    if not sym_info:
-        return None, [{"reason": "symbol info unavailable"}]
-    cache, reports = {}, []
-    for chain in STRATEGY_CHAINS:
+def xau_setups(mt5, sym):
+    """Every chain that currently has a valid setup + a report for each chain."""
+    sym_info, tick = mt5.symbol_info(sym), mt5.symbol_info_tick(sym)
+    if not sym_info or not tick:
+        return [], [{"reason": "symbol info / tick unavailable"}]
+    cache, setups, reports = {}, [], []
+    for chain in XAU_CHAINS:
         try:
-            setup, rep = evaluate_chain(mt5, broker_symbol, chain, sym_info, cache, day_bias)
+            setup, rep = evaluate_chain(mt5, sym, chain, sym_info, tick, cache)
         except Exception as exc:
             setup, rep = None, {"chain": chain["name"], "reason": f"error: {exc}"}
         reports.append(rep)
         if setup:
-            return setup, reports
-    return None, reports
+            setups.append(setup)
+    return setups, reports
 
 
-# ---- Sizing & execution --------------------------------------------------------------------------------
-def calc_volume_for_risk(mt5, sym_info, order_type, price, sl, risk_pct):
-    """Lot size so a stop-out loses risk_pct of EQUITY. Rounds DOWN to the volume step, never up to the minimum lot:
-    below volume_min -> (None, reason). Capped at volume_max. Returns (volume, detail) or (None, reason)."""
-    acct = mt5.account_info()
-    if not acct or float(acct.equity) <= 0:
-        return None, "no account equity"
-    equity = float(acct.equity)
-    lpl = _loss_per_lot(sym_info, price, sl, mt5, order_type)  # live tick value/size from symbol_info
+def scan_symbol(mt5, broker_symbol, day_bias=None):
+    """Dry-run helper for the routes: (first setup or None, reports)."""
+    setups, reports = xau_setups(mt5, broker_symbol)
+    return (setups[0] if setups else None), reports
+
+
+def stored_day_bias(sym):
+    return None
+
+
+# ---- Sizing & orders ----------------------------------------------------------------------------------
+def size_lots(mt5, sym_info, order_type, price, sl, risk_money):
+    """Lots so that a stop-out loses `risk_money` (account currency, i.e. cents here), from the broker's live tick value.
+    Floored to the volume step; below volume_min -> (None, reason) (never rounded up past the risk cap); capped at volume_max."""
+    lpl = _loss_per_lot(sym_info, price, sl, mt5, order_type)
     if lpl <= 0:
         return None, "cannot compute loss per lot (missing tick value/size)"
     vmin, vmax = float(sym_info.volume_min), float(sym_info.volume_max)
     step = float(sym_info.volume_step) or vmin
-    risk_money = equity * float(risk_pct) / 100.0
-    vol = min(vmax, math.floor(risk_money / lpl / step + 1e-9) * step)
+    vol = min(vmax, 1000.0, math.floor(risk_money / lpl / step + 1e-9) * step)
     if vol < vmin - 1e-12:
-        return None, (f"calculated lot {round(risk_money / lpl, 4)} is below minimum {vmin} "
-                      f"(min lot would risk {round(vmin * lpl / equity * 100, 2)}% of equity, target {risk_pct}%)")
+        return None, f"lot {round(risk_money / lpl, 4)} for risk {round(risk_money, 2)} is below the minimum {vmin} (min lot would risk {round(vmin * lpl, 2)})"
+    acct = mt5.account_info()
     margin = mt5.order_calc_margin(order_type, sym_info.name, vol, price)
-    free = float(acct.margin_free)
-    while margin is not None and margin > free * 0.95:  # only ever shrinks the lot
+    while margin is not None and acct is not None and margin > float(acct.margin_free) * 0.95:
         vol = math.floor((vol - step) / step + 1e-9) * step
         if vol < vmin - 1e-12:
             return None, "not enough free margin for the minimum lot"
         margin = mt5.order_calc_margin(order_type, sym_info.name, vol, price)
-    vol = round(vol, 8)
-    return vol, {"equity": equity, "risk_pct_target": risk_pct, "risk_pct_actual": round(vol * lpl / equity * 100.0, 2),
-                 "volume": vol, "loss_per_lot": round(lpl, 4), "margin": margin}
+    return round(vol, 8), {"risk_money": round(risk_money, 2), "loss_per_lot": round(lpl, 4), "volume": round(vol, 8)}
 
 
-def send_headway_mt5_trade(mt5, broker_symbol, action, sl, tp, comment="Railway EA", risk_pct=None, fixed_volume=None):
-    """Sends a market order sized to risk_pct % of equity (entry -> SL distance). fixed_volume (connectivity tests only)
-    bypasses sizing."""
+def send_order(mt5, sym, action, volume, sl=0.0, tp=0.0, comment="XAUFVG"):
+    """Market order. sl/tp 0 = none. Returns dict(success, order, deal, price, volume)."""
     try:
-        mt5.symbol_select(broker_symbol, True)
-        sym_info = mt5.symbol_info(broker_symbol)
-        tick = mt5.symbol_info_tick(broker_symbol)
+        mt5.symbol_select(sym, True)
+        sym_info, tick = mt5.symbol_info(sym), mt5.symbol_info_tick(sym)
         if not sym_info or not tick:
             return {"success": False, "error": "No live symbol/tick data found"}
-
         is_buy = action.upper() == "BUY"
-        order_type = mt5.ORDER_TYPE_BUY if is_buy else mt5.ORDER_TYPE_SELL
         price = float(tick.ask) if is_buy else float(tick.bid)
-        digits = sym_info.digits
-        ok_sl, sl_reason = min_sl_check(sym_info, broker_symbol, price, sl)
-        if not ok_sl:
-            log_event("WARN", "SL_FILTER", f"{broker_symbol} trade rejected: {sl_reason}")
-            return {"success": False, "error": f"stop too tight: {sl_reason}", "final": True}
-
-        if fixed_volume is not None:
-            volume = float(fixed_volume)
-        else:
-            if risk_pct is None:
-                return {"success": False, "error": "no risk_pct given"}
-            volume, sizing = calc_volume_for_risk(mt5, sym_info, order_type, price, sl, float(risk_pct))
-            if volume is None:
-                log_event("WARN", "RISK_SIZING", f"{broker_symbol} trade skipped: {sizing}")
-                return {"success": False, "error": f"risk sizing refused: {sizing}", "final": True}
-            log_event("INFO", "RISK_SIZING", f"{broker_symbol} sized {volume} lots for {risk_pct}% risk", sizing)
-
-        base_request = {
-            "action": mt5.TRADE_ACTION_DEAL, "symbol": broker_symbol, "volume": volume, "type": order_type,
-            "price": round(price, digits), "sl": round(float(sl), digits), "tp": round(float(tp), digits),
-            "deviation": 30, "magic": MAGIC_NUMBER, "comment": comment[:31], "type_time": mt5.ORDER_TIME_GTC,
-        }
+        d = sym_info.digits
+        base = {"action": mt5.TRADE_ACTION_DEAL, "symbol": sym, "volume": float(volume),
+                "type": mt5.ORDER_TYPE_BUY if is_buy else mt5.ORDER_TYPE_SELL, "price": round(price, d),
+                "sl": round(float(sl), d) if sl else 0.0, "tp": round(float(tp), d) if tp else 0.0,
+                "deviation": 30, "magic": MAGIC_NUMBER, "comment": comment[:31], "type_time": mt5.ORDER_TIME_GTC}
+        last = None
         for filling in (mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_RETURN):
-            req = dict(base_request)
+            req = dict(base)
             req["type_filling"] = filling
-            result = mt5.order_send(req)
-            if result is None:
+            res = mt5.order_send(req)
+            if res is None:
                 continue
-            if result.retcode == mt5.TRADE_RETCODE_DONE:
-                return {"success": True, "order": result.order, "price": result.price, "volume": volume, "comment": result.comment}
-            if result.retcode != 10030:
-                return {"success": False, "retcode": result.retcode, "comment": result.comment}
-        return {"success": False, "error": f"Order rejected by MT5: {mt5.last_error()}"}
+            if res.retcode == mt5.TRADE_RETCODE_DONE:
+                return {"success": True, "order": res.order, "deal": getattr(res, "deal", 0), "price": res.price, "volume": volume}
+            last = {"success": False, "retcode": res.retcode, "comment": res.comment}
+            if res.retcode != 10030:
+                return last
+        return last or {"success": False, "error": f"Order rejected by MT5: {mt5.last_error()}"}
     except Exception as e:
-        log_event("ERROR", "EXECUTION", f"Trade send exception on {broker_symbol}: {e}")
+        log_event("ERROR", "EXECUTION", f"Trade send exception on {sym}: {e}")
         return {"success": False, "error": str(e)}
 
 
-# ---- Scanner & scheduler -------------------------------------------------------------------------------
-def background_scan_and_trade():
-    """Scans every symbol with the Stoch/Env/FVG strategy and places trades (40% risk normal, 50% special)."""
+def send_headway_mt5_trade(mt5, broker_symbol, action, sl, tp, comment="Railway EA", risk_pct=None, fixed_volume=None):
+    """Connectivity-test wrapper (/force-trade): fixed volume only."""
+    if fixed_volume is None:
+        return {"success": False, "error": "fixed_volume required"}
+    return send_order(mt5, broker_symbol, action, fixed_volume, sl, tp, comment)
+
+
+def close_position(mt5, pos, comment="XAUFVG close"):
+    try:
+        tick = mt5.symbol_info_tick(pos.symbol)
+        is_buy = pos.type == mt5.POSITION_TYPE_BUY
+        sym_info = mt5.symbol_info(pos.symbol)
+        base = {"action": mt5.TRADE_ACTION_DEAL, "symbol": pos.symbol, "volume": pos.volume,
+                "type": mt5.ORDER_TYPE_SELL if is_buy else mt5.ORDER_TYPE_BUY, "position": pos.ticket,
+                "price": round(float(tick.bid if is_buy else tick.ask), sym_info.digits), "deviation": 30,
+                "magic": MAGIC_NUMBER, "comment": comment[:31], "type_time": mt5.ORDER_TIME_GTC}
+        for filling in (mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_FOK, mt5.ORDER_FILLING_RETURN):
+            req = dict(base)
+            req["type_filling"] = filling
+            res = mt5.order_send(req)
+            if res is not None and res.retcode == mt5.TRADE_RETCODE_DONE:
+                return True
+        return False
+    except Exception as e:
+        log_event("ERROR", "CLOSE", f"close {getattr(pos, 'ticket', '?')} failed: {e}")
+        return False
+
+
+def modify_sl(mt5, pos, new_sl):
+    try:
+        d = mt5.symbol_info(pos.symbol).digits
+        res = mt5.order_send({"action": mt5.TRADE_ACTION_SLTP, "position": pos.ticket, "symbol": pos.symbol,
+                              "sl": round(float(new_sl), d), "tp": pos.tp})
+        return res is not None and res.retcode == mt5.TRADE_RETCODE_DONE
+    except Exception as e:
+        log_event("ERROR", "TRAIL", f"modify {pos.ticket} failed: {e}")
+        return False
+
+
+# ---- Live engine ---------------------------------------------------------------------------------------
+def new_xau_state():
+    return {"starter": {"phase": "pending"}, "zones": {}, "pos": {}, "burst": {"BUY": False, "SELL": False}}
+
+
+def spread_cost_per_lot(sym_info):
+    """Spread cost for 1 lot in account currency = spread points * point / tick_size * tick_value."""
+    tick_size = float(getattr(sym_info, "trade_tick_size", 0) or 0)
+    tick_val = float(getattr(sym_info, "trade_tick_value", 0) or 0)
+    point, spread = float(getattr(sym_info, "point", 0) or 0), float(getattr(sym_info, "spread", 0) or 0)
+    if tick_size <= 0 or tick_val <= 0 or point <= 0:
+        return None
+    return spread * point / tick_size * tick_val
+
+
+def lowest_spread_symbol(mt5):
+    best, rows = None, {}
+    for b in BASE_SYMBOLS:
+        sym = b + SYMBOL_SUFFIX
+        try:
+            mt5.symbol_select(sym, True)
+            cost = spread_cost_per_lot(mt5.symbol_info(sym))
+        except Exception:
+            cost = None
+        rows[sym] = cost
+        if cost is not None and (best is None or cost < rows[best]):
+            best = sym
+    return best, rows
+
+
+def _pos_by_ticket(mt5):
+    return {int(p.ticket): p for p in get_open_ea_positions(mt5)}
+
+
+def handle_closed(mt5, x, ticket, meta):
+    """A tracked trade vanished: if it lost on its SL, update the zone re-entry rule."""
+    try:
+        deals = mt5.history_deals_get(position=int(ticket)) or []
+    except Exception:
+        deals = []
+    outs = [d for d in deals if d.entry == 1]
+    pnl = sum(float(d.profit) + float(getattr(d, "swap", 0)) + float(getattr(d, "commission", 0)) for d in deals)
+    hit_sl = any(getattr(d, "reason", None) == 4 for d in outs)  # DEAL_REASON_SL
+    zone = x["zones"].setdefault(meta["zkey"], {})
+    if pnl < 0 and hit_sl:
+        if meta.get("fixed"):
+            zone["disabled"] = True
+            log_event("INFO", "ZONE", f"{meta['zkey']} re-entry lost on SL -> zone disabled")
+        else:
+            zone["sl_hit"] = True
+            log_event("INFO", "ZONE", f"{meta['zkey']} lost on SL -> one fixed {FIXED_SL_C}c re-entry allowed")
+    log_event("INFO", "TRADE_CLOSED", f"{meta['chain']} {meta['dir']} #{ticket} closed pnl {round(pnl, 2)}{' (SL)' if hit_sl else ''}")
+
+
+def monitor_positions(mt5, x):
+    open_pos = _pos_by_ticket(mt5)
+    for tk, meta in list(x["pos"].items()):
+        if int(tk) not in open_pos:
+            handle_closed(mt5, x, tk, meta)
+            x["pos"].pop(tk, None)
+    slope_cache = {}
+    for tk, meta in list(x["pos"].items()):
+        pos = open_pos.get(int(tk))
+        if not pos:
+            continue
+        key = (meta["sym"], meta["ltf"])
+        if key not in slope_cache:
+            d = get_tf_rates(mt5, meta["sym"], meta["ltf"])
+            se = stoch_env(*_closed(d)[2:5]) if d is not None else None
+            slope_cache[key] = se["slope"] if se else None
+        slope = slope_cache[key]
+        # Momentum-loss exit
+        if slope is not None and ((meta["dir"] == "BUY" and slope < 0) or (meta["dir"] == "SELL" and slope > 0)):
+            if close_position(mt5, pos, "XAUFVG ML exit"):
+                log_event("INFO", "ML_EXIT", f"{meta['chain']} {meta['dir']} #{tk} closed on Stochastic momentum loss (zone {meta['zkey']})")
+                x["pos"].pop(tk, None)
+            continue
+        # Trailing stop (1D-4H-30M)
+        if meta.get("trail"):
+            r, entry = meta["r_dist"], meta["entry"]
+            prof = (float(pos.price_current) - entry) if meta["dir"] == "BUY" else (entry - float(pos.price_current))
+            sign = 1 if meta["dir"] == "BUY" else -1
+            if prof >= 1.0 * r and meta["stage"] < 2:
+                if modify_sl(mt5, pos, entry):
+                    meta["stage"] = 2
+                    log_event("INFO", "TRAIL", f"#{tk} +1.0R -> SL to entry")
+            elif prof >= 0.75 * r and meta["stage"] < 1:
+                if modify_sl(mt5, pos, entry - sign * 0.5 * r):
+                    meta["stage"] = 1
+                    log_event("INFO", "TRAIL", f"#{tk} +0.75R -> SL to entry -/+ 0.5R")
+    for d in ("BUY", "SELL"):
+        if not any(m["dir"] == d for m in x["pos"].values()):
+            x["burst"][d] = False
+
+
+def run_starter(mt5, x):
+    st = x["starter"]
+    if st["phase"] == "open":
+        pos = _pos_by_ticket(mt5).get(int(st["ticket"]))
+        if pos is None:
+            st.update(phase="done", note="closed externally")
+            return
+        net = float(pos.profit) + float(getattr(pos, "swap", 0)) + float(getattr(pos, "commission", 0))
+        aged = (time_module.time() - st["opened"]) / 60.0 > STARTER_MAX_MINUTES
+        if net >= STARTER_TARGET_C or aged:
+            if close_position(mt5, pos, "XAUFVG starter close"):
+                st.update(phase="done", pnl=round(net, 4), volume=st["volume"], closed_utc=datetime.now(timezone.utc).isoformat(),
+                          note="target reached" if net >= STARTER_TARGET_C else f"force-closed after {STARTER_MAX_MINUTES} min")
+                log_event("INFO", "STARTER", f"starter closed, net {round(net, 4)}c, {st['volume']} lots -> normal strategy starts", st)
+        return
+    if st["phase"] != "pending" or not is_market_open():
+        return
+    sym, costs = lowest_spread_symbol(mt5)
+    if not sym:
+        return
+    setups, _ = xau_setups(mt5, sym)
+    if not setups:
+        return
+    s = setups[0]
+    order_type = mt5.ORDER_TYPE_BUY if s["action"] == "BUY" else mt5.ORDER_TYPE_SELL
+    sym_info = mt5.symbol_info(sym)
+    vol = min(STARTER_LOTS, float(sym_info.volume_max))
+    margin = mt5.order_calc_margin(order_type, sym, vol, s["entry"])
+    acct = mt5.account_info()
+    if margin is None or acct is None or margin > float(acct.margin_free):
+        st.update(phase="skipped", note=f"{vol} lots needs margin {margin}, free margin {getattr(acct, 'margin_free', None)}")
+        log_event("WARN", "STARTER", f"starter on {sym} impossible ({st['note']}); skipping to the normal strategy", {"spread_costs": costs})
+        return
+    res = send_order(mt5, sym, s["action"], vol, 0.0, 0.0, "XAUFVG starter")
+    log_event("INFO", "STARTER", f"starter {s['action']} {vol} lots {sym} (lowest spread pair)", {"result": res, "spread_costs": costs})
+    if res.get("success"):
+        st.update(phase="open", ticket=int(res.get("order")), symbol=sym, volume=vol, opened=time_module.time())
+    else:
+        st.update(phase="skipped", note=f"order rejected: {res}")
+
+
+def open_setup_trades(mt5, x, s, sym_info):
+    """Applies the sizing rules: solo (<=15%, max 5), fixed 5.0c zone re-entry, burst-4 compounding."""
+    zk = s["zkey"]
+    zone = x["zones"].setdefault(zk, {})
+    if zone.get("disabled") or any(m["zkey"] == zk for m in x["pos"].values()):
+        return
+    open_pos = _pos_by_ticket(mt5)
+    if len(open_pos) >= MAX_OPEN_POSITIONS:
+        return
+    d = s["action"]
+    order_type = mt5.ORDER_TYPE_BUY if d == "BUY" else mt5.ORDER_TYPE_SELL
+    same = [(tk, m) for tk, m in x["pos"].items() if m["dir"] == d and int(tk) in open_pos]
+    profit_other = any(float(open_pos[int(tk)].profit) > 0 and m["chain"] != s["chain"] for tk, m in same)
+    balance = float(mt5.account_info().balance)
+    plan = []
+    if len(same) >= 2 and profit_other:
+        n = 1 if x["burst"][d] else 4
+        plan = [("burst", balance * BASE_RISK_PCT / 100.0)] * n
+    else:
+        if sum(1 for m in x["pos"].values() if m.get("solo")) >= MAX_SOLO_POSITIONS:
+            return
+        if zone.get("sl_hit"):
+            if zone.get("reentry_used"):
+                return
+            plan = [("fixed", FIXED_SL_C)]
+        else:
+            plan = [("solo", balance * min(SOLO_RISK_CAP_PCT, BASE_RISK_PCT) / 100.0)]
+    for kind, risk_money in plan:
+        vol, detail = size_lots(mt5, sym_info, order_type, s["entry"], s["sl"], risk_money)
+        if vol is None:
+            log_event("WARN", "RISK_SIZING", f"{s['chain']} {d} skipped: {detail}")
+            return
+        log_trade_to_console(sym_info.name, d, s["entry"], s["sl"], s["tp"],
+                             f"XAU {s['chain']} {kind} | RR {s['rr']} | HTF strong {s['ht_strong']} | zones {s['zones']}")
+        res = send_order(mt5, sym_info.name, d, vol, s["sl"], s["tp"], f"XAUFVG {s['chain']} {kind}")
+        log_event("INFO", "EXECUTION", f"{sym_info.name} {kind} {d} {vol} lots", {"sizing": detail, "result": res})
+        if not res.get("success"):
+            return
+        pid = res.get("order")
+        try:
+            dl = mt5.history_deals_get(ticket=int(res.get("deal"))) if res.get("deal") else None
+            if dl:
+                pid = dl[0].position_id or pid
+        except Exception:
+            pass
+        x["pos"][str(int(pid))] = {"zkey": zk, "chain": s["chain"], "dir": d, "entry": s["entry"], "sl": s["sl"], "tp": s["tp"],
+                                   "r_dist": s["r_dist"], "trail": s["trail"], "stage": 0, "solo": kind != "burst",
+                                   "fixed": kind == "fixed", "ltf": s["ltf"], "sym": sym_info.name}
+        if kind == "fixed":
+            zone["reentry_used"] = True
+        if kind == "burst":
+            x["burst"][d] = True
+
+
+def default_state():
+    return {"xau": new_xau_state(), "last_scan": None}
+
+
+def run_cycle():
+    """One engine pass: exits/trailing -> starter -> new entries (entries only inside 06:00-17:59 local time)."""
     if not scan_lock.acquire(blocking=False):
-        log_event("WARN", "SCAN", "Scan already in progress, skipping overlapping run.")
         return
     mt5 = None
     try:
-        mt5 = connect_and_login()
         state = load_state()
-        ensure_daily_bias(mt5, state)
-        traded = state.setdefault("traded_setups", {})
-        cutoff = time_module.time() - 14 * 86400
-        for k in [k for k, v in traded.items() if v < cutoff]:
-            traded.pop(k, None)
-        for base_symbol in BASE_SYMBOLS:
-            broker_symbol = f"{base_symbol}{SYMBOL_SUFFIX}"
-            try:
-                if not mt5.symbol_select(broker_symbol, True):
-                    log_event("WARN", "SYMBOL", f"{broker_symbol} not found on broker.")
-                    continue
-                if has_open_position(mt5, broker_symbol):
-                    continue
-                setup, reports = scan_symbol(mt5, broker_symbol, (state.get('crt_bias', {}).get(broker_symbol) or {}).get('bias'))
-                if not setup:
-                    continue
-                if setup["key"] in traded:
-                    continue
-                log_trade_to_console(
-                    broker_symbol, setup["action"], setup["entry"], setup["sl"], setup["tp"],
-                    f"Stoch(21,3,3)+Env(14)+FVG {setup['chain']} | risk {setup['risk_pct']}% | RR {setup['rr']} | "
-                    f"readiness {setup['readiness']} | HTF {setup['htf_zone']} | LTF {setup['ltf_zone']}")
-                res = send_headway_mt5_trade(
-                    mt5, broker_symbol, setup["action"], setup["sl"], setup["tp"],
-                    comment=f"STOCHFVG {setup['chain']} {int(setup['risk_pct'])}%", risk_pct=setup["risk_pct"])
-                log_event("INFO", "EXECUTION", f"{broker_symbol} execution result", res)
-                if res.get("success") or res.get("final"):
-                    traded[setup["key"]] = time_module.time()
-            except Exception as sym_err:
-                log_event("ERROR", "SYMBOL_SCAN", f"Error scanning {broker_symbol}: {sym_err}")
+        x = state.setdefault("xau", new_xau_state())
+        for k, v in new_xau_state().items():
+            x.setdefault(k, v)
+        if not is_market_open() and not x["pos"] and x["starter"]["phase"] != "open":
+            return  # nothing to manage and outside the window: do not even connect
+        mt5 = connect_and_login()
+        monitor_positions(mt5, x)
+        run_starter(mt5, x)
+        if is_market_open() and x["starter"]["phase"] in ("done", "skipped"):
+            sym = XAU_BASE + SYMBOL_SUFFIX
+            if mt5.symbol_select(sym, True):
+                sym_info = mt5.symbol_info(sym)
+                setups, _ = xau_setups(mt5, sym)
+                for s in setups:
+                    open_setup_trades(mt5, x, s, sym_info)
         state["last_scan"] = datetime.now(timezone.utc).isoformat()
         save_state(state)
     except Exception as e:
-        log_event("ERROR", "BRIDGE", f"Bridge/Scan connection failed: {e}", {"trace": traceback.format_exc()})
+        log_event("ERROR", "ENGINE", f"cycle failed: {e}", {"trace": traceback.format_exc()})
     finally:
         close_mt5(mt5)
         scan_lock.release()
 
 
+background_scan_and_trade = run_cycle
+
+
 def auto_scheduler_loop():
-    """Every 5 minutes (inside the trading window): scan. Every 15 minutes: bar-count self-check."""
-    time_module.sleep(35)
+    """Engine runs every 60 s (every 15 s while the starter trade is open)."""
+    time_module.sleep(30)
     while True:
-        now = datetime.now(timezone.utc)
-        time_module.sleep((300 - ((now.minute % 5) * 60 + now.second)) + 4)
-        if not is_market_open():
-            log_event("INFO", "SCHEDULER", "Outside trading window ({:%H:%M}-{:%H:%M} UTC Mon-Fri).".format(TRADE_START, TRADE_END))
-            continue
-        background_scan_and_trade()
-        if datetime.now(timezone.utc).minute % 15 < 5:
-            mt5 = None
-            try:
-                mt5 = connect_and_login()
-                log_timeframe_check(mt5)
-            except Exception as e:
-                log_event("WARN", "TF_CHECK", f"Timeframe self-check failed: {e}")
-            finally:
-                close_mt5(mt5)
+        run_cycle()
+        fast = (load_state().get("xau", {}).get("starter", {}).get("phase") == "open")
+        time_module.sleep(15 if fast else 60)
+
+
+
+# ===================================================================================================
+#  THE ONLY STRATEGY: Stochastic(21,3,3) bias + Envelope(14) readiness + HTF/LTF Fair Value Gaps
+# ===================================================================================================
+
+
+
+
+
+
+# ---- Indicators -------------------------------------------------------------------------------------
+
+
+
+
+
+
+# ---- Fair Value Gaps ---------------------------------------------------------------------------------
+
+
+
+
+
+
+# ---- Step 1: daily bias with CRT (Candle Range Theory), computed at 00:00 UTC (then every 4h for symbols with no D1 signal) --------
+
+
+
+
+
+
+
+
+
+
+
+
+# ---- Strategy chain evaluation ------------------------------------------------------------------------
+
+
+
+
+# ---- Sizing & execution --------------------------------------------------------------------------------
+
+
+
+
+# ---- Scanner & scheduler -------------------------------------------------------------------------------
+
+
 
 
 
@@ -880,11 +1049,12 @@ def auto_scheduler_loop():
 # --- TIMEFRAME ROLES & SELF-CHECK ---
 # What each chart timeframe is used for, and how many bars that job needs at minimum.
 TIMEFRAME_ROLES = [
-    ("D1",  "TIMEFRAME_D1",  120, "HTF: POI (FVG) + take profit for 1D-4H and 1D-4H-30M; Stoch(21,3,3)/Env(14) bias"),
-    ("H4",  "TIMEFRAME_H4",  120, "1D-4H entry/SL; HTF for 4H-30M; middle zone of 1D-4H-30M"),
-    ("H1",  "TIMEFRAME_H1",  120, "HTF for 1H-15M: POI (FVG) + take profit"),
-    ("M30", "TIMEFRAME_M30", 120, "LTF entry/SL for 4H-30M and 1D-4H-30M"),
-    ("M15", "TIMEFRAME_M15", 120, "LTF entry/SL for 1H-15M"),
+    ("D1",  "TIMEFRAME_D1",  80,   "HTF of 1D-4H-30M; weekly bias source"),
+    ("H4",  "TIMEFRAME_H4",  80,   "HTF of 4H-30M and 4H-30M-15M; MTF of 1D-4H-30M"),
+    ("H1",  "TIMEFRAME_H1",  80,   "HTF of 1H-15M"),
+    ("M30", "TIMEFRAME_M30", 120,  "HTF of 30M-5M; LTF of 4H-30M and 1D-4H-30M; MTF of 4H-30M-15M"),
+    ("M15", "TIMEFRAME_M15", 120,  "LTF of 1H-15M and 4H-30M-15M"),
+    ("M5",  "TIMEFRAME_M5",  120,  "LTF of 30M-5M"),
 ]
 
 
@@ -957,13 +1127,15 @@ def is_authorized():
 @app.route("/", methods=["GET"])
 def status():
     return jsonify({
-        "status": "Stoch(21,3,3)+Env(14)+FVG EA",
+        "status": "XAUUSD multi-timeframe FVG + Stoch(21,3,3) + Env(14) EA",
         "market_open": is_market_open(),
-        "trading_hours": "none (24/5, always scanning)",
+        "trading_hours": f"06:00-17:59 local (UTC{UTC_OFFSET_H:+g})",
+        "local_time": f"{local_now():%Y-%m-%d %H:%M}",
+        "starter": (load_state().get("xau") or {}).get("starter"),
         "missing_env": MISSING_ENV,
         "utc_time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
         "last_scan": load_state().get("last_scan"),
-        "chains": [{"name": c["name"], "risk_pct": c["risk"]} for c in STRATEGY_CHAINS],
+        "chains": [c["name"] for c in XAU_CHAINS],
     }), 200
 
 
@@ -972,29 +1144,14 @@ def strategy_config():
     if not is_authorized():
         return jsonify({"error": "Unauthorized"}), 401
     return jsonify({
-        "RISK_NORMAL_PCT": RISK_NORMAL_PCT, "RISK_SPECIAL_PCT": RISK_SPECIAL_PCT, "ENV_DEVIATION_PCT": ENV_DEVIATION_PCT,
-        "STOCH_TF": STOCH_TF_MODE, "MIN_RR": MIN_RR, "stoch": [STOCH_K, STOCH_D, STOCH_SLOW], "env_period": ENV_PERIOD,
-        "chains": STRATEGY_CHAINS,
-        "SAME_SYMBOL_COOLDOWN_MIN": SAME_SYMBOL_COOLDOWN_MIN, "MIN_SL_POINTS": MIN_SL_POINTS,
-        "BIAS_SCHEDULE": BIAS_RESCAN, "crt_bias": load_state().get("crt_bias", {}),
+        "window_local": "06:00-17:59", "UTC_OFFSET_H": UTC_OFFSET_H, "BASE_RISK_PCT": BASE_RISK_PCT, "solo_cap_pct": SOLO_RISK_CAP_PCT,
+        "fixed_reentry_c": FIXED_SL_C, "max_open": MAX_OPEN_POSITIONS, "max_solo": MAX_SOLO_POSITIONS,
+        "starter": {"lots": STARTER_LOTS, "target_c": STARTER_TARGET_C, "max_minutes": STARTER_MAX_MINUTES},
+        "stoch": [STOCH_K, STOCH_D, STOCH_SLOW], "env_period": ENV_PERIOD, "swing_w": SWING_W, "fvg_days": FVG_DAYS,
+        "chains": XAU_CHAINS, "MIN_SL_POINTS": MIN_SL_POINTS, "state": load_state().get("xau"),
     }), 200
 
 
-@app.route("/force-crt-scan", methods=["GET"])
-def crt_bias_scan():
-    """Forces a CRT daily-bias scan now and stamps it as today's 00:00 UTC bias (trading then uses it). ?force=0 only shows."""
-    if not is_authorized():
-        return jsonify({"error": "Unauthorized"}), 401
-    mt5 = None
-    try:
-        if request.args.get("force", "1") != "0":
-            mt5 = connect_and_login()
-            ensure_daily_bias(mt5, load_state(), force=True)
-        return jsonify({"BIAS_SCHEDULE": BIAS_RESCAN, "crt_bias": load_state().get("crt_bias", {})}), 200
-    except Exception as exc:
-        return jsonify({"error": str(exc)}), 200
-    finally:
-        close_mt5(mt5)
 
 
 @app.route("/strategy-scan", methods=["GET"])
@@ -1127,7 +1284,7 @@ def auto_scan_all_pairs():
     if not is_market_open():
         return jsonify({
             "status": "Blocked",
-            "reason": "Outside trading hours ({:%H:%M}-{:%H:%M} UTC Mon-Fri)".format(TRADE_START, TRADE_END)
+            "reason": f"Outside trading hours (06:00-17:59 local, UTC{UTC_OFFSET_H:+g})"
         }), 200
 
     threading.Thread(target=background_scan_and_trade, daemon=True).start()
@@ -1316,23 +1473,24 @@ def all_screenshot():
                 mt5.symbol_select(sym, True)
                 setup, reps = scan_symbol(mt5, sym, stored_day_bias(sym))
                 for r in reps:
-                    scan_rows.append({"symbol": sym, "chain": r.get("chain"), "bias": r.get("bias"), "crt_day": r.get("crt_day_bias"), "readiness": r.get("readiness"),
-                                      "%K": r.get("main"), "%D": r.get("signal"), "result": "SETUP READY" if r.get("setup") else r.get("reason")})
+                    scan_rows.append({"symbol": sym, "chain": r.get("chain"), "bias": r.get("bias"), "week": r.get("week_bias"), "ht_strong": r.get("ht_strong"),
+                                      "%K": r.get("main"), "slope": r.get("slope"), "result": "SETUP READY" if r.get("setup") else r.get("reason")})
             except Exception as exc:
                 scan_rows.append({"symbol": sym, "result": f"error: {exc}"})
-        sections.append(("Strategy scan (dry run)", table(scan_rows, ["symbol", "chain", "bias", "crt_day", "readiness", "%K", "%D", "result"])))
+        sections.append(("Strategy scan (dry run)", table(scan_rows, ["symbol", "chain", "bias", "week", "ht_strong", "%K", "slope", "result"])))
         try:
             tf = check_all_timeframes(mt5)
             trows = [{"symbol": s_, **{k: f"{v.get('bars')}/{v.get('needed')}" for k, v in d.items() if isinstance(v, dict)}} for s_, d in tf.items()]
-            sections.append(("Timeframe bars (D1,H4,H1,M30,M15)", table(trows, ["symbol", "D1", "H4", "H1", "M30", "M15"])))
+            sections.append(("Timeframe bars (D1,H4,H1,M30,M15,M5)", table(trows, ["symbol", "D1", "H4", "H1", "M30", "M15", "M5"])))
         except Exception as exc:
             sections.append(("Timeframes", f"<p class=m>error: {_h.escape(str(exc))}</p>"))
     except Exception as exc:
         sections.append(("MT5 connection", f"<p class=m>error: {_h.escape(str(exc))}</p>"))
     finally:
         close_mt5(mt5)
-    cfg = {"RISK_NORMAL_PCT": RISK_NORMAL_PCT, "RISK_SPECIAL_PCT": RISK_SPECIAL_PCT, "ENV_DEVIATION_PCT": ENV_DEVIATION_PCT,
-           "STOCH_TF": STOCH_TF_MODE, "MIN_RR": MIN_RR, "COOLDOWN_MIN": SAME_SYMBOL_COOLDOWN_MIN, "last_scan": load_state().get("last_scan")}
+    xs = load_state().get("xau") or {}
+    cfg = {"local_time": f"{local_now():%H:%M} (UTC{UTC_OFFSET_H:+g})", "window": "06:00-17:59 local", "BASE_RISK_PCT": BASE_RISK_PCT,
+           "starter": (xs.get("starter") or {}).get("phase"), "tracked_trades": len(xs.get("pos") or {}), "last_scan": load_state().get("last_scan")}
     sections.append(("Config / status", table([cfg], list(cfg))))
     logs = [{"time": l.get("timestamp_utc"), "level": l.get("level"), "tag": l.get("category"), "message": l.get("message")}
             for l in list(EVENT_LOGS)[:60]]
