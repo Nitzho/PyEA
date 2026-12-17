@@ -365,7 +365,6 @@ def unpack_candles(rates):
 XAU_BASE = "XAUUSD"
 UTC_OFFSET_H = _env_float("TRADE_UTC_OFFSET_HOURS", 1)   # your local time = UTC + this (default UTC+1)
 WINDOW_START_H, WINDOW_END_H = 6, 18                     # trade only 06:00-17:59 LOCAL time
-BASE_RISK_PCT = _env_float("BASE_RISK_PCT", 15)          # base_risk_pct (solo trades use min(15, base_risk_pct))
 SOLO_RISK_CAP_PCT = 15.0
 FIXED_SL_C = 5.0                                         # fixed risk (account cents) for the single zone re-entry
 MAX_OPEN_POSITIONS = 150
@@ -379,12 +378,13 @@ TF_BARS = {"M5": 1100, "M15": 400, "M30": 500, "H1": 300, "H4": 300, "D1": 300}
 FVG_DAYS = {"HTF": 7, "MTF": 5, "LTF": 3}
 # tfs = (HTF, [MTF,] LTF). Entry + SL on the LTF, TP on the HTF/LTF swing. trail / max_rr / weekly per the spec.
 XAU_CHAINS = [
-    {"name": "4H-30M", "tfs": ("H4", "M30"), "trail": False, "max_rr": None, "weekly": False},
-    {"name": "1H-15M", "tfs": ("H1", "M15"), "trail": False, "max_rr": None, "weekly": False},
-    {"name": "30M-5M", "tfs": ("M30", "M5"), "trail": False, "max_rr": None, "weekly": False},
-    {"name": "1D-4H-30M", "tfs": ("D1", "H4", "M30"), "trail": True, "max_rr": None, "weekly": True},
-    {"name": "4H-30M-15M", "tfs": ("H4", "M30", "M15"), "trail": False, "max_rr": 1.0, "weekly": False},
+    {"name": "4H-30M", "tfs": ("H4", "M30"), "entry": "M5", "sltf": "M30", "risk": 5.0, "trail": False, "weekly": False, "max_rr": None},
+    {"name": "1H-15M", "tfs": ("H1", "M15"), "entry": "M5", "sltf": "M15", "risk": 5.0, "trail": False, "weekly": False, "max_rr": None},
+    {"name": "30M-5M", "tfs": ("M30", "M5"), "entry": "M5", "sltf": "M30", "risk": 5.0, "trail": False, "weekly": False, "max_rr": None},
+    {"name": "1D-4H-30M", "tfs": ("D1", "H4", "M30"), "entry": "M15", "sltf": "M30", "risk": 10.0, "trail": True, "weekly": True, "max_rr": None},
+    {"name": "4H-30M-15M", "tfs": ("H4", "M30", "M15"), "entry": "M5", "sltf": "M15", "risk": 10.0, "trail": False, "weekly": False, "max_rr": 1.0},
 ]
+MIN_SL_PRICE = 2.5   # minimum stop distance in price points (XAUUSD $)
 
 
 def local_now():
@@ -476,7 +476,7 @@ def swings(h, l, w=SWING_W):
 
 
 def get_1d_week_bias(t, o, h, l, c):
-    """Weekly bias from the two most recent COMPLETED weeks of D1 candles (w2 = earlier, w1 = latest)."""
+    """Weekly bias from the last two COMPLETED weekly candles built from D1 (w2 = 2 weeks ago, w1 = last week)."""
     weeks, order = {}, []
     cur = datetime.now(timezone.utc).isocalendar()[:2]
     for i in range(len(t)):
@@ -492,36 +492,32 @@ def get_1d_week_bias(t, o, h, l, c):
     if len(order) < 2:
         return None
     w2, w1 = weeks[order[-2]], weeks[order[-1]]
-    if w1["l"] < w2["l"] and w1["c"] > w2["l"]:
-        return "BUY"
-    if w1["h"] > w2["h"] and w1["c"] < w2["h"]:
-        return "SELL"
-    if w1["c"] > w2["h"]:
-        return "BUY"
-    if w1["c"] < w2["l"]:
-        return "SELL"
-    return "BUY" if w1["c"] > w1["o"] else "SELL"
+    if w1["c"] > w2["c"]:
+        return "SELL" if w1["h"] > w2["h"] else "BUY"
+    if w1["c"] < w2["c"]:
+        return "BUY" if w1["l"] < w2["l"] else "SELL"
+    return None
 
 
 # ---- Signal chains ------------------------------------------------------------------------------------
 def evaluate_chain(mt5, sym, chain, sym_info, tick, cache):
-    """One chain. Returns (setup or None, report). HTF/MTF/LTF FVGs of the trade direction must all overlap the entry bar
-    (HTF FVG <= 7d old, MTF <= 5d, LTF <= 3d) with stoch_slope > 0 (buy) / < 0 (sell) on the entry (LTF) timeframe."""
+    """One chain. HTF (<=7d), LTF (<=3d) and, if present, MTF (<=5d) FVGs of the trade direction must overlap the Entry-TF
+    candle, with stoch_slope > 0 (buy) / < 0 (sell) on the Entry TF. SL from SL_TF swings, TP from HTF/LTF swings."""
     tfs = chain["tfs"]
-    htf, ltf = tfs[0], tfs[-1]
+    htf, ltf, etf, sltf = tfs[0], tfs[-1], chain["entry"], chain["sltf"]
     mtf = tfs[1] if len(tfs) == 3 else None
     rep = {"chain": chain["name"], "bias": None, "reason": None}
-    for tf in tfs:
+    for tf in set(tfs) | {etf, sltf}:
         if tf not in cache:
             d = get_tf_rates(mt5, sym, tf)
             cache[tf] = _closed(d) if d is not None else None
         if cache[tf] is None:
             rep["reason"] = f"not enough {tf} bars"
             return None, rep
-    t, o, h, l, c = cache[ltf]
+    t, o, h, l, c = cache[etf]
     se = stoch_env(h, l, c)
     if not se:
-        rep["reason"] = f"not enough {ltf} bars for Stoch/Env"
+        rep["reason"] = f"not enough {etf} bars for Stoch/Env"
         return None, rep
     rep.update({"main": round(se["main"], 2), "slope": round(se["slope"], 2)})
     if se["slope"] == 0:
@@ -530,12 +526,12 @@ def evaluate_chain(mt5, sym, chain, sym_info, tick, cache):
     direction = "BUY" if se["slope"] > 0 else "SELL"
     rep["bias"] = direction
     if chain["weekly"]:
-        wb = get_1d_week_bias(*cache["D1"]) if cache.get("D1") else None
+        wb = get_1d_week_bias(*cache["D1"])
         rep["week_bias"] = wb
         if wb != direction:
             rep["reason"] = f"1D weekly bias {wb} does not match {direction}"
             return None, rep
-    bar_lo, bar_hi = l[-1], h[-1]
+    bar_lo, bar_hi = l[-1], h[-1]  # the Entry-TF candle
     zones = {}
     for role, tf in (("HTF", htf), ("MTF", mtf), ("LTF", ltf)):
         if tf is None:
@@ -543,42 +539,42 @@ def evaluate_chain(mt5, sym, chain, sym_info, tick, cache):
         tt, _o, hh, ll, _c = cache[tf]
         z = next((z for z in fvg_zones(tt, hh, ll, direction, FVG_DAYS[role]) if z["low"] <= bar_hi and z["high"] >= bar_lo), None)
         if not z:
-            rep["reason"] = f"no {direction} {tf} FVG ({FVG_DAYS[role]}d) overlapping the entry bar"
+            rep["reason"] = f"no {direction} {tf} FVG ({FVG_DAYS[role]}d) overlapping the {etf} entry candle"
             return None, rep
         zones[role] = {"tf": tf, **z}
     hse = stoch_env(cache[htf][2], cache[htf][3], cache[htf][4])
-    ht_strong = bool(hse and (hse["strong_buy"] if direction == "BUY" else hse["strong_sell"]))
-    rep["ht_strong"] = ht_strong
+    lse = stoch_env(cache[ltf][2], cache[ltf][3], cache[ltf][4])
+    key = "strong_buy" if direction == "BUY" else "strong_sell"
+    ht_strong, lt_strong = bool(hse and hse[key]), bool(lse and lse[key])
+    rep.update({"ht_strong": ht_strong, "lt_strong": lt_strong})
     entry = float(tick.ask) if direction == "BUY" else float(tick.bid)
-    ltf_hi, ltf_lo = swings(h, l)
-    hth, htl = swings(cache[htf][2], cache[htf][3])
+    sl_hi, sl_lo = swings(cache[sltf][2], cache[sltf][3])
+    lt_hi, lt_lo = swings(cache[ltf][2], cache[ltf][3])
+    ht_hi, ht_lo = swings(cache[htf][2], cache[htf][3])
     if direction == "BUY":
-        sl_c = [p for _, p in ltf_lo if p < entry]
-        sl = sl_c[-1] if sl_c else bar_lo * 0.999
-        src = hth if ht_strong else ltf_hi
-        tp_c = [p for _, p in src if p > entry]
-        tp = min(tp_c) if tp_c else None
+        sl = sl_lo[-1][1] if sl_lo and sl_lo[-1][1] < entry else bar_lo * 0.999   # last confirmed SL_TF swing low
+        src = ht_hi if ht_strong else lt_hi
+        tp = src[-1][1] if src else None
         ok = tp is not None and sl < entry < tp
     else:
-        sl_c = [p for _, p in ltf_hi if p > entry]
-        sl = sl_c[-1] if sl_c else bar_hi * 1.001
-        src = htl if ht_strong else ltf_lo
-        tp_c = [p for _, p in src if p < entry]
-        tp = max(tp_c) if tp_c else None
+        sl = sl_hi[-1][1] if sl_hi and sl_hi[-1][1] > entry else bar_hi * 1.001
+        src = ht_lo if ht_strong else lt_lo
+        tp = src[-1][1] if src else None
         ok = tp is not None and tp < entry < sl
     if not ok:
-        rep["reason"] = "no valid swing TP/SL (need sl < entry < tp for buy, tp < entry < sl for sell)"
+        rep["reason"] = "swing TP/SL order check failed (buy: sl < entry < tp, sell: tp < entry < sl)"
         return None, rep
     r_dist = abs(entry - sl)
-    ok_sl, why = min_sl_check(sym_info, sym, entry, sl)
-    if not ok_sl:
-        rep["reason"] = why
+    if r_dist < MIN_SL_PRICE:
+        rep["reason"] = f"stop distance {round(r_dist, 2)} is below the {MIN_SL_PRICE}-point minimum"
         return None, rep
     if chain["max_rr"] is not None and abs(tp - entry) > chain["max_rr"] * r_dist:
         tp = entry + chain["max_rr"] * r_dist if direction == "BUY" else entry - chain["max_rr"] * r_dist
+    hz = zones["HTF"]
     setup = {"action": direction, "entry": entry, "sl": sl, "tp": tp, "r_dist": r_dist, "rr": round(abs(tp - entry) / r_dist, 2),
-             "chain": chain["name"], "trail": chain["trail"], "ht_strong": ht_strong, "ltf": ltf, "zones": zones,
-             "zkey": f"{sym}|{chain['name']}|{direction}|{zones['HTF']['t']}|{zones['LTF']['t']}"}
+             "chain": chain["name"], "trail": chain["trail"], "ht_strong": ht_strong, "lt_strong": lt_strong, "ltf": etf,
+             "base_risk": chain["risk"], "zones": zones,
+             "zkey": f"{sym}|{chain['name']}|{direction}|{hz['t']}|{zones['LTF']['t']}|{round(hz['low'], 2)}-{round(hz['high'], 2)}"}
     rep["setup"] = setup
     return setup, rep
 
@@ -747,7 +743,8 @@ def handle_closed(mt5, x, ticket, meta):
     pnl = sum(float(d.profit) + float(getattr(d, "swap", 0)) + float(getattr(d, "commission", 0)) for d in deals)
     hit_sl = any(getattr(d, "reason", None) == 4 for d in outs)  # DEAL_REASON_SL
     zone = x["zones"].setdefault(meta["zkey"], {})
-    if pnl < 0 and hit_sl:
+    zone_has_open = any(m["zkey"] == meta["zkey"] for tk, m in x["pos"].items() if str(tk) != str(ticket))
+    if pnl < 0 and hit_sl and not zone_has_open:
         if meta.get("fixed"):
             zone["disabled"] = True
             log_event("INFO", "ZONE", f"{meta['zkey']} re-entry lost on SL -> zone disabled")
@@ -790,7 +787,7 @@ def monitor_positions(mt5, x):
                     meta["stage"] = 2
                     log_event("INFO", "TRAIL", f"#{tk} +1.0R -> SL to entry")
             elif prof >= 0.75 * r and meta["stage"] < 1:
-                if modify_sl(mt5, pos, entry - sign * 0.5 * r):
+                if modify_sl(mt5, pos, entry + sign * 0.5 * r):
                     meta["stage"] = 1
                     log_event("INFO", "TRAIL", f"#{tk} +0.75R -> SL to entry -/+ 0.5R")
     for d in ("BUY", "SELL"):
@@ -843,9 +840,14 @@ def open_setup_trades(mt5, x, s, sym_info):
     """Applies the sizing rules: solo (<=15%, max 5), fixed 5.0c zone re-entry, burst-4 compounding."""
     zk = s["zkey"]
     zone = x["zones"].setdefault(zk, {})
-    if zone.get("disabled") or any(m["zkey"] == zk for m in x["pos"].values()):
+    if zone.get("disabled"):
         return
     open_pos = _pos_by_ticket(mt5)
+    zone_trades = [tk for tk, m in x["pos"].items() if m["zkey"] == zk and int(tk) in open_pos]
+    if zone_trades:
+        # zone already has an open trade: only add if ALL existing zone trades are in profit AND (ht_strong OR lt_strong)
+        if not (all(float(open_pos[int(tk)].profit) > 0 for tk in zone_trades) and (s["ht_strong"] or s["lt_strong"])):
+            return
     if len(open_pos) >= MAX_OPEN_POSITIONS:
         return
     d = s["action"]
@@ -856,7 +858,7 @@ def open_setup_trades(mt5, x, s, sym_info):
     plan = []
     if len(same) >= 2 and profit_other:
         n = 1 if x["burst"][d] else 4
-        plan = [("burst", balance * BASE_RISK_PCT / 100.0)] * n
+        plan = [("burst", balance * s["base_risk"] / 100.0)] * n
     else:
         if sum(1 for m in x["pos"].values() if m.get("solo")) >= MAX_SOLO_POSITIONS:
             return
@@ -865,8 +867,10 @@ def open_setup_trades(mt5, x, s, sym_info):
                 return
             plan = [("fixed", FIXED_SL_C)]
         else:
-            plan = [("solo", balance * min(SOLO_RISK_CAP_PCT, BASE_RISK_PCT) / 100.0)]
+            plan = [("solo", balance * min(SOLO_RISK_CAP_PCT, s["base_risk"]) / 100.0)]
     for kind, risk_money in plan:
+        if len(_pos_by_ticket(mt5)) >= MAX_OPEN_POSITIONS:
+            return
         vol, detail = size_lots(mt5, sym_info, order_type, s["entry"], s["sl"], risk_money)
         if vol is None:
             log_event("WARN", "RISK_SIZING", f"{s['chain']} {d} skipped: {detail}")
@@ -1144,7 +1148,7 @@ def strategy_config():
     if not is_authorized():
         return jsonify({"error": "Unauthorized"}), 401
     return jsonify({
-        "window_local": "06:00-17:59", "UTC_OFFSET_H": UTC_OFFSET_H, "BASE_RISK_PCT": BASE_RISK_PCT, "solo_cap_pct": SOLO_RISK_CAP_PCT,
+        "window_local": "06:00-17:59", "UTC_OFFSET_H": UTC_OFFSET_H, "chain_risk_pct": {c["name"]: c["risk"] for c in XAU_CHAINS}, "solo_cap_pct": SOLO_RISK_CAP_PCT,
         "fixed_reentry_c": FIXED_SL_C, "max_open": MAX_OPEN_POSITIONS, "max_solo": MAX_SOLO_POSITIONS,
         "starter": {"lots": STARTER_LOTS, "target_c": STARTER_TARGET_C, "max_minutes": STARTER_MAX_MINUTES},
         "stoch": [STOCH_K, STOCH_D, STOCH_SLOW], "env_period": ENV_PERIOD, "swing_w": SWING_W, "fvg_days": FVG_DAYS,
@@ -1489,7 +1493,7 @@ def all_screenshot():
     finally:
         close_mt5(mt5)
     xs = load_state().get("xau") or {}
-    cfg = {"local_time": f"{local_now():%H:%M} (UTC{UTC_OFFSET_H:+g})", "window": "06:00-17:59 local", "BASE_RISK_PCT": BASE_RISK_PCT,
+    cfg = {"local_time": f"{local_now():%H:%M} (UTC{UTC_OFFSET_H:+g})", "window": "06:00-17:59 local", "chain_risk_pct": {c["name"]: c["risk"] for c in XAU_CHAINS},
            "starter": (xs.get("starter") or {}).get("phase"), "tracked_trades": len(xs.get("pos") or {}), "last_scan": load_state().get("last_scan")}
     sections.append(("Config / status", table([cfg], list(cfg))))
     logs = [{"time": l.get("timestamp_utc"), "level": l.get("level"), "tag": l.get("category"), "message": l.get("message")}
