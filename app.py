@@ -1453,6 +1453,11 @@ def debug_login():
         except Exception as e:
             net.append({"host": f"{h}:{prt}", "ok": False, "err": str(e)})
     rep["tcp_reachability_from_log_hosts"] = net
+    try:
+        out = subprocess.run("find /root/.wine/drive_c /tmp -type f -size +1M -mmin -90 -printf '%s %TT %p\\n' 2>/dev/null | head -60; ls -la '" + base + "' | head -60", shell=True, capture_output=True, text=True, timeout=20).stdout
+        rep["recent_big_files"] = out.splitlines()
+    except Exception as e:
+        rep["recent_big_files"] = [str(e)]
     rep["servers_dat_bytes"] = os.path.getsize(base + "/Config/servers.dat") if os.path.exists(base + "/Config/servers.dat") else None
     rep["config_files"] = sorted(os.listdir(base + "/Config")) if os.path.isdir(base + "/Config") else None
     try:
