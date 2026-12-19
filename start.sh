@@ -52,7 +52,7 @@ fi
 
 # The bundled terminal (build 5834) is rejected by the broker: "authorization failed (Old version)".
 # Install the current MetaQuotes build over it before starting (config/servers.dat are kept).
-if [ "${MT5_SKIP_UPDATE:-0}" != "1" ]; then
+if [ "${MT5_RUN_SETUP:-0}" = "1" ]; then
   echo "Installing current MetaTrader 5 build..."
   if wget -q -O /tmp/mt5setup.exe https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe; then
     timeout 900 wine /tmp/mt5setup.exe /auto >/tmp/mt5_setup.log 2>&1 || echo "mt5setup exit/timeout: $?"
