@@ -1458,6 +1458,12 @@ def debug_login():
         rep["recent_big_files"] = out.splitlines()
     except Exception as e:
         rep["recent_big_files"] = [str(e)]
+    try:
+        rep["setup_log_tail"] = open("/tmp/mt5_setup.log", errors="ignore").read()[-1500:].splitlines()
+        rep["setup_procs"] = subprocess.run("pgrep -af 'mt5setup|setup' | head", shell=True, capture_output=True, text=True).stdout.splitlines()
+        rep["mt5_dir_new"] = subprocess.run("find /root/.wine/drive_c -path '*MetaTrader*' -newer /tmp/mt5setup.exe -type f | head -30; ls /root/.wine/drive_c/users/root/AppData/Local /root/.wine/drive_c/users/root/Temp 2>&1 | head -30", shell=True, capture_output=True, text=True).stdout.splitlines()
+    except Exception as e:
+        rep["setup_log_tail"] = [str(e)]
     rep["servers_dat_bytes"] = os.path.getsize(base + "/Config/servers.dat") if os.path.exists(base + "/Config/servers.dat") else None
     rep["config_files"] = sorted(os.listdir(base + "/Config")) if os.path.isdir(base + "/Config") else None
     try:
