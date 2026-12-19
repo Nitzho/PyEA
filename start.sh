@@ -52,7 +52,7 @@ fi
 
 # The bundled terminal (build 5834) is rejected by the broker: "authorization failed (Old version)".
 # Install the current MetaQuotes build over it before starting (config/servers.dat are kept).
-if [ "${MT5_RUN_SETUP:-1}" = "1" ]; then
+if [ "${MT5_RUN_SETUP:-0}" = "1" ]; then
   echo "Installing current MetaTrader 5 build..."
   if wget -q -O /tmp/mt5setup.exe https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe; then
     (WINEDEBUG=err+all timeout 1500 wine /tmp/mt5setup.exe /auto >/tmp/mt5_setup.log 2>&1; echo "setup exit $?" >>/tmp/mt5_setup.log) &
@@ -92,6 +92,23 @@ if [ -f "$MT5_EXE" ]; then
   fi
 else
   echo "Warning: MT5 executable not found at $MT5_EXE"
+fi
+
+# The terminal shows an "Updates have been downloaded - Restart" dialog; the broker rejects the old build
+# until it is installed. Click Restart so the terminal updates itself.
+if pgrep -f terminal64.exe >/dev/null 2>&1; then
+  MT5_LOG_DIR="/root/.wine/drive_c/Program Files/MetaTrader 5/logs"
+  for _ in $(seq 1 30); do
+    if cat "$MT5_LOG_DIR"/*.log 2>/dev/null | tr -d '\000' | grep -aq "downloaded successfully"; then
+      sleep 3
+      echo "LiveUpdate downloaded; clicking Restart to install it."
+      xdotool mousemove 585 573 click 1 || true
+      sleep 60
+      break
+    fi
+    sleep 3
+  done
+  cat "$MT5_LOG_DIR"/*.log 2>/dev/null | tr -d '\000' | grep -a -E "build [0-9]+ started|authorization|authorized" | tail -5 || true
 fi
 
 if [ -f "$WINE_PY" ]; then
