@@ -50,6 +50,21 @@ if [ -f "$MT5_INI" ]; then
   fi
 fi
 
+# The bundled terminal (build 5834) is rejected by the broker: "authorization failed (Old version)".
+# Install the current MetaQuotes build over it before starting (config/servers.dat are kept).
+if [ "${MT5_SKIP_UPDATE:-0}" != "1" ]; then
+  echo "Installing current MetaTrader 5 build..."
+  if wget -q -O /tmp/mt5setup.exe https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe; then
+    timeout 900 wine /tmp/mt5setup.exe /auto >/tmp/mt5_setup.log 2>&1 || echo "mt5setup exit/timeout: $?"
+    pkill -f terminal64.exe 2>/dev/null || true
+    sleep 5
+  else
+    echo "Warning: could not download mt5setup.exe"
+  fi
+  MT5_LOG_DIR="/root/.wine/drive_c/Program Files/MetaTrader 5/logs"
+  ls -la "/root/.wine/drive_c/Program Files/MetaTrader 5/" | head -30
+fi
+
 if [ -f "$MT5_EXE" ]; then
   if [ -f "$MT5_INI_RUNTIME" ]; then
     wine "$MT5_EXE" /portable /config:"Z:\\tmp\\mt5_config.ini" >/tmp/mt5_terminal.log 2>&1 &
@@ -76,27 +91,6 @@ if [ -f "$MT5_EXE" ]; then
       echo "Error: terminal64.exe exited during startup. Wine output:" >&2
       cat /tmp/mt5_terminal.log >&2 || true
     fi
-  fi
-  # The bundled terminal build is too old for the broker ("authorization failed (Old version)").
-  # LiveUpdate downloads the new build on first launch; restart the terminal so it gets applied.
-  if [ "$TERMINAL_UP" -eq 1 ]; then
-    MT5_LOG_DIR="/root/.wine/drive_c/Program Files/MetaTrader 5/logs"
-    for _ in $(seq 1 24); do
-      if cat "$MT5_LOG_DIR"/*.log 2>/dev/null | tr -d '\000' | grep -aq "downloaded successfully"; then
-        echo "LiveUpdate downloaded; restarting terminal to apply it."
-        pkill -f terminal64.exe || true
-        sleep 8
-        if [ -f "$MT5_INI_RUNTIME" ]; then
-          wine "$MT5_EXE" /portable /config:"Z:\\tmp\\mt5_config.ini" >>/tmp/mt5_terminal.log 2>&1 &
-        else
-          wine "$MT5_EXE" /portable >>/tmp/mt5_terminal.log 2>&1 &
-        fi
-        sleep 40
-        break
-      fi
-      sleep 5
-    done
-    cat "$MT5_LOG_DIR"/*.log 2>/dev/null | tr -d '\000' | grep -a -E "build [0-9]+ started|authorization|authorized|LiveUpdate" | tail -8 || true
   fi
 else
   echo "Warning: MT5 executable not found at $MT5_EXE"
