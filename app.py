@@ -1454,7 +1454,7 @@ def debug_login():
             net.append({"host": f"{h}:{prt}", "ok": False, "err": str(e)})
     rep["tcp_reachability_from_log_hosts"] = net
     try:
-        out = subprocess.run("find /root/.wine/drive_c /tmp -type f -size +1M -mmin -90 -printf '%s %TT %p\\n' 2>/dev/null | head -60; ls -la '" + base + "' | head -60", shell=True, capture_output=True, text=True, timeout=20).stdout
+        out = subprocess.run("find '/root/.wine/drive_c/Program Files' /root/.wine/drive_c/users /root/.wine/drive_c/ProgramData /tmp -type f -size +300k -printf '%s %TT %p\\n' 2>/dev/null | head -60; ls -la '" + base + "' | head -60", shell=True, capture_output=True, text=True, timeout=20).stdout
         rep["recent_big_files"] = out.splitlines()
     except Exception as e:
         rep["recent_big_files"] = [str(e)]
