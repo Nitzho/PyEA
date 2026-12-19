@@ -1458,7 +1458,7 @@ def debug_login():
     try:
         c = create_mt5_client(retries=1, timeout=20)
         ok = c.initialize(path=MT5_PATH, portable=True, timeout=30000)
-        rep["init_without_credentials"] = {"ok": bool(ok), "last_error": tuple(c.last_error())}
+        rep["init_without_credentials"] = {"ok": bool(ok), "last_error": [str(x) for x in c.last_error()]}
         if ok:
             ti = c.terminal_info()
             rep["terminal_info"] = {k: getattr(ti, k, None) for k in ("connected", "trade_allowed", "build", "company", "name")} if ti else None
@@ -1467,7 +1467,7 @@ def debug_login():
         close_mt5(c)
     except Exception as e:
         rep["init_without_credentials"] = {"error": str(e)}
-    return jsonify(_plain(rep))
+    return jsonify(rep)
 
 
 def raw_server_repr(v):
