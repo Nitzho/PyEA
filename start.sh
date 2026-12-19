@@ -77,6 +77,27 @@ if [ -f "$MT5_EXE" ]; then
       cat /tmp/mt5_terminal.log >&2 || true
     fi
   fi
+  # The bundled terminal build is too old for the broker ("authorization failed (Old version)").
+  # LiveUpdate downloads the new build on first launch; restart the terminal so it gets applied.
+  if [ "$TERMINAL_UP" -eq 1 ]; then
+    MT5_LOG_DIR="/root/.wine/drive_c/Program Files/MetaTrader 5/logs"
+    for _ in $(seq 1 24); do
+      if cat "$MT5_LOG_DIR"/*.log 2>/dev/null | tr -d '\000' | grep -aq "downloaded successfully"; then
+        echo "LiveUpdate downloaded; restarting terminal to apply it."
+        pkill -f terminal64.exe || true
+        sleep 8
+        if [ -f "$MT5_INI_RUNTIME" ]; then
+          wine "$MT5_EXE" /portable /config:"Z:\\tmp\\mt5_config.ini" >>/tmp/mt5_terminal.log 2>&1 &
+        else
+          wine "$MT5_EXE" /portable >>/tmp/mt5_terminal.log 2>&1 &
+        fi
+        sleep 40
+        break
+      fi
+      sleep 5
+    done
+    cat "$MT5_LOG_DIR"/*.log 2>/dev/null | tr -d '\000' | grep -a -E "build [0-9]+ started|authorization|authorized|LiveUpdate" | tail -8 || true
+  fi
 else
   echo "Warning: MT5 executable not found at $MT5_EXE"
 fi
