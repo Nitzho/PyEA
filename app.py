@@ -1414,6 +1414,66 @@ def _grab_screen_png():
     return None, errors
 
 
+@app.route("/debug/login", methods=["GET"])
+def debug_login():
+    """Read-only login diagnostics (no secrets): credential shape, terminal logs, network reachability.
+    Open: /debug/login?key=API_SECRET"""
+    if not is_authorized():
+        return jsonify({"error": "Unauthorized"}), 401
+    import glob, re, socket, subprocess
+    rep = {}
+    raw_pw, raw_srv, raw_id = os.environ.get("MT5_PASSWORD", ""), os.environ.get("MT5_SERVER", ""), os.environ.get("MT5_ACCOUNT_ID", "")
+    rep["credentials_shape"] = {
+        "account_id": {"digits": bool(raw_id.strip().isdigit()), "len": len(raw_id), "has_whitespace": raw_id != raw_id.strip()},
+        "password": {"len": len(raw_pw), "has_leading_trailing_ws": raw_pw != raw_pw.strip(), "has_quotes": any(c in raw_pw for c in "\"'"),
+                     "starts_with": raw_pw[:1] if raw_pw[:1] in "_-" else "(alnum)", "non_ascii": any(ord(c) > 127 for c in raw_pw)},
+        "server": {"value": raw_server_repr(raw_srv)},
+    }
+    rep["terminal_process"] = subprocess.run("pgrep -af terminal64 | head -3", shell=True, capture_output=True, text=True).stdout.strip()
+    base = "/root/.wine/drive_c/Program Files/MetaTrader 5"
+    logs = {}
+    hosts = set()
+    for f in sorted(glob.glob(base + "/logs/*.log"))[-2:] + sorted(glob.glob(base + "/Logs/*.log"))[-2:]:
+        try:
+            txt = open(f, "rb").read().decode("utf-16", errors="ignore") if open(f, "rb").read(2) in (b"\xff\xfe", b"\xfe\xff") else open(f, "rb").read().decode("utf-8", errors="ignore")
+        except Exception as e:
+            txt = f"read error: {e}"
+        lines = txt.splitlines()
+        logs[os.path.basename(f)] = [re.sub(r"(?i)(password\W+)\S+", r"\1***", l) for l in lines[-60:]]
+        for l in lines:
+            for m in re.findall(r"\b(\d{1,3}(?:\.\d{1,3}){3}):(\d+)", l):
+                hosts.add(m)
+    rep["terminal_logs_tail"] = logs
+    net = []
+    for h, prt in sorted(hosts)[:12]:
+        t0 = time_module.time()
+        try:
+            socket.create_connection((h, int(prt)), timeout=4).close()
+            net.append({"host": f"{h}:{prt}", "ok": True, "ms": int((time_module.time() - t0) * 1000)})
+        except Exception as e:
+            net.append({"host": f"{h}:{prt}", "ok": False, "err": str(e)})
+    rep["tcp_reachability_from_log_hosts"] = net
+    rep["servers_dat_bytes"] = os.path.getsize(base + "/Config/servers.dat") if os.path.exists(base + "/Config/servers.dat") else None
+    rep["config_files"] = sorted(os.listdir(base + "/Config")) if os.path.isdir(base + "/Config") else None
+    try:
+        c = create_mt5_client(retries=1, timeout=20)
+        ok = c.initialize(path=MT5_PATH, portable=True, timeout=30000)
+        rep["init_without_credentials"] = {"ok": bool(ok), "last_error": tuple(c.last_error())}
+        if ok:
+            ti = c.terminal_info()
+            rep["terminal_info"] = {k: getattr(ti, k, None) for k in ("connected", "trade_allowed", "build", "company", "name")} if ti else None
+            ai = c.account_info()
+            rep["already_logged_in_account"] = getattr(ai, "login", None) if ai else None
+        close_mt5(c)
+    except Exception as e:
+        rep["init_without_credentials"] = {"error": str(e)}
+    return jsonify(_plain(rep))
+
+
+def raw_server_repr(v):
+    return repr(v)
+
+
 @app.route("/screenshot", methods=["GET"])
 def debug_screen():
     """Screenshot of the virtual display (MT5 terminal). Open: /screenshot?key=API_SECRET"""
