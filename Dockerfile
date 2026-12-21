@@ -73,14 +73,7 @@ COPY . /app
 # 4b. Install the CURRENT MetaTrader 5 with MetaQuotes' own installer under Wine *staging*
 # (stable Wine trips the installer's anti-debug check; the old bundled terminal is rejected by brokers).
 RUN wget -q -O /tmp/mt5setup.exe https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe && \
-    xvfb-run -a bash -c '\
-      wineboot -u >/dev/null 2>&1; sleep 5; \
-      wine winecfg -v win11 >/dev/null 2>&1; \
-      (timeout 900 wine /tmp/mt5setup.exe /auto >/tmp/mt5setup.log 2>&1 &) ; \
-      for i in $(seq 1 120); do \
-        if [ -f "/root/.wine/drive_c/Program Files/MetaTrader 5/terminal64.exe" ] && pgrep -f terminal64.exe >/dev/null; then break; fi; sleep 5; \
-      done; \
-      sleep 20; pkill -f terminal64.exe; pkill -f mt5setup; sleep 3; wineserver -k; true' && \
+    xvfb-run -a bash /app/install_mt5.sh && \
     test "$(stat -c %s "/root/.wine/drive_c/Program Files/MetaTrader 5/terminal64.exe")" -gt 100000000 && \
     rm -f /tmp/mt5setup.exe && \
     mkdir -p "/root/.wine/drive_c/Program Files/MetaTrader 5/Config" && \
