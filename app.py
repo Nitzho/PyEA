@@ -718,65 +718,75 @@ def spread_cost_per_lot(sym_info):
 
 
 LAST_PAIR_SCAN = {}
+_PAIR_CACHE = {"t": 0.0, "res": None}
+PAIR_SCAN_EVERY = 120  # seconds; the full scan subscribes to every symbol, so it is cached
 
 
 def lowest_spread_symbol(mt5, max_check=15):
-    """Scan EVERY symbol the broker offers (not a fixed list); return the tradable one with the lowest spread cost per lot
-    that has a live tick (tick time within 10 min of the newest tick seen; MT5 tick times are broker-server time, not UTC).
-    Returns (symbol, {symbol: cost} for the cheapest candidates). Diagnostics go to LAST_PAIR_SCAN."""
-    diag = {"symbols": 0, "tradable": 0, "with_cost": 0, "ticks_checked": 0, "fresh": 0, "sample": []}
-    LAST_PAIR_SCAN.clear(); LAST_PAIR_SCAN.update(diag)
+    """Scan EVERY tradable symbol the broker offers; return the one with the lowest REAL spread cost per lot
+    (live ask-bid * tick_value / tick_size). Unsubscribed symbols report spread 0 and no ticks, so every tradable symbol is
+    subscribed first, given a few seconds to quote, then read. A symbol counts only if its tick is within 10 min of the newest
+    tick seen (tick times are broker-server time, not UTC). Non-chosen symbols are unsubscribed again.
+    Cached for PAIR_SCAN_EVERY seconds. Returns (symbol, {symbol: cost}); diagnostics in LAST_PAIR_SCAN."""
+    if _PAIR_CACHE["res"] is not None and time_module.time() - _PAIR_CACHE["t"] < PAIR_SCAN_EVERY:
+        return _PAIR_CACHE["res"]
+    diag = {"symbols": 0, "tradable": 0, "quoting": 0, "fresh": 0, "scan_seconds": None, "sample": []}
+    t0 = time_module.time()
     try:
         allsyms = mt5.symbols_get() or []
     except Exception as exc:
         allsyms = []
         diag["error"] = f"symbols_get: {exc}"
     diag["symbols"] = len(allsyms)
-    full = getattr(mt5, "SYMBOL_TRADE_MODE_FULL", 4)
-    cands = []
+    full = int(getattr(mt5, "SYMBOL_TRADE_MODE_FULL", 4))
+    names = []
     for si in allsyms:
         try:
-            if int(getattr(si, "trade_mode", 0)) != int(full):
-                continue
-            diag["tradable"] += 1
-            cost = spread_cost_per_lot(si)
-            if cost is not None and cost >= 0:
-                cands.append((cost, si.name))
+            if int(getattr(si, "trade_mode", 0)) == full:
+                names.append(si.name)
         except Exception:
             continue
-    diag["with_cost"] = len(cands)
-    cands.sort()
-    ticks = []
-    for cost, name in cands[:max_check * 4]:
+    diag["tradable"] = len(names)
+    for n in names:
         try:
-            mt5.symbol_select(name, True)
-            tick = mt5.symbol_info_tick(name)
-            diag["ticks_checked"] += 1
-            if tick and float(tick.bid) > 0 and float(tick.time) > 0:
-                ticks.append((name, float(tick.time)))
-            if len(diag["sample"]) < 5:
-                diag["sample"].append({"name": name, "cost": round(cost, 4), "tick_time": getattr(tick, "time", None), "bid": getattr(tick, "bid", None)})
+            mt5.symbol_select(n, True)
+        except Exception:
+            pass
+    time_module.sleep(4)  # let quotes arrive
+    quotes = []
+    for n in names:
+        try:
+            tick = mt5.symbol_info_tick(n)
+            if not tick or float(tick.bid) <= 0 or float(tick.ask) <= 0 or float(tick.ask) < float(tick.bid):
+                continue
+            si = mt5.symbol_info(n)
+            ts, tv = float(getattr(si, "trade_tick_size", 0) or 0), float(getattr(si, "trade_tick_value", 0) or 0)
+            if ts <= 0 or tv <= 0:
+                continue
+            quotes.append((n, float(tick.time), (float(tick.ask) - float(tick.bid)) / ts * tv))
         except Exception:
             continue
+    diag["quoting"] = len(quotes)
     rows, best = {}, None
-    if ticks:
-        newest = max(t for _n, t in ticks)
-        for name, tt in ticks:
-            if newest - tt > 600:
-                continue
+    if quotes:
+        newest = max(q[1] for q in quotes)
+        fresh = sorted((q for q in quotes if newest - q[1] <= 600), key=lambda q: q[2])
+        diag["fresh"] = len(fresh)
+        for n, _tt, cost in fresh[:max_check]:
+            rows[n] = round(cost, 4)
+        best = fresh[0][0] if fresh else None
+        diag["sample"] = [{"name": n, "cost": round(c, 4)} for n, _t, c in fresh[:5]]
+    keep = set(rows) | {b + SYMBOL_SUFFIX for b in BASE_SYMBOLS}
+    for n in names:
+        if n not in keep:
             try:
-                cost = spread_cost_per_lot(mt5.symbol_info(name))
+                mt5.symbol_select(n, False)
             except Exception:
-                continue
-            if cost is None:
-                continue
-            diag["fresh"] += 1
-            rows[name] = round(cost, 4)
-            if best is None or cost < rows[best]:
-                best = name
-            if len(rows) >= max_check:
-                break
-    LAST_PAIR_SCAN.update(diag)
+                pass
+    diag["scan_seconds"] = round(time_module.time() - t0, 1)
+    LAST_PAIR_SCAN.clear(); LAST_PAIR_SCAN.update(diag)
+    if best:
+        _PAIR_CACHE.update(t=time_module.time(), res=(best, rows))
     return best, rows
 
 
