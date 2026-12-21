@@ -785,8 +785,7 @@ def lowest_spread_symbol(mt5, max_check=15):
                 pass
     diag["scan_seconds"] = round(time_module.time() - t0, 1)
     LAST_PAIR_SCAN.clear(); LAST_PAIR_SCAN.update(diag)
-    if best:
-        _PAIR_CACHE.update(t=time_module.time(), res=(best, rows))
+    _PAIR_CACHE.update(t=time_module.time(), res=(best, rows))  # cache misses too, so a closed market is not rescanned every cycle
     return best, rows
 
 
