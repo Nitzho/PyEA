@@ -1,3 +1,17 @@
+# ---- Stage 1: install the CURRENT MetaTrader 5 using Wine *staging* (stable trips the installer's anti-debug check) ----
+FROM ubuntu:22.04 AS mt5install
+ENV DEBIAN_FRONTEND=noninteractive DISPLAY=:99 WINEARCH=win64 WINEPREFIX=/root/.wine WINEDLLOVERRIDES="mscoree,mshtml="
+RUN dpkg --add-architecture i386 && apt-get update && apt-get install -y --no-install-recommends ca-certificates curl gnupg wget xvfb x11-utils procps && \
+    mkdir -pm755 /etc/apt/keyrings && \
+    wget -O /etc/apt/keyrings/winehq-archive.key https://dl.winehq.org/wine-builds/winehq.key && \
+    wget -NP /etc/apt/sources.list.d/ https://dl.winehq.org/wine-builds/ubuntu/dists/jammy/winehq-jammy.sources && \
+    apt-get update && apt-get install -y --install-recommends winehq-staging && rm -rf /var/lib/apt/lists/*
+COPY install_mt5.sh /install_mt5.sh
+RUN wget -q -O /tmp/mt5setup.exe https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe && \
+    xvfb-run -a bash /install_mt5.sh && \
+    test "$(stat -c %s "/root/.wine/drive_c/Program Files/MetaTrader 5/terminal64.exe")" -gt 100000000
+
+# ---- Stage 2: runtime (Wine stable, as before) ----
 FROM ubuntu:22.04
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -18,7 +32,6 @@ RUN dpkg --add-architecture i386 && \
         unzip \
         xvfb \
         x11-utils \
-        xdotool \
         imagemagick \
         python3 \
         python3-pip && \
@@ -37,7 +50,7 @@ RUN if [ -f /tmp/winehq.key ]; then \
         wget -NP /etc/apt/sources.list.d/ https://dl.winehq.org/wine-builds/ubuntu/dists/jammy/winehq-jammy.sources; \
     fi && \
     apt-get update && \
-    apt-get install -y --install-recommends winehq-staging && \
+    apt-get install -y --install-recommends winehq-stable && \
     rm -rf /var/lib/apt/lists/*
 
 # 2. Install Windows embedded Python 3.10 + numpy==1.26.4 + MetaTrader5 + rpyc==5.0.1 wheels (single install; never overlay a second numpy) into Wine drive_c
@@ -70,16 +83,10 @@ RUN pip3 install --no-cache-dir -r /app/requirements.txt && \
 # 4. Copy app files and unpack MT5 terminal + servers.dat
 COPY . /app
 
-# 4b. Install the CURRENT MetaTrader 5 with MetaQuotes' own installer under Wine *staging*
-# (stable Wine trips the installer's anti-debug check; the old bundled terminal is rejected by brokers).
-RUN wget -q -O /tmp/mt5setup.exe https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe && \
-    xvfb-run -a bash /app/install_mt5.sh && \
-    test "$(stat -c %s "/root/.wine/drive_c/Program Files/MetaTrader 5/terminal64.exe")" -gt 100000000 && \
-    rm -f /tmp/mt5setup.exe && \
-    mkdir -p "/root/.wine/drive_c/Program Files/MetaTrader 5/Config" && \
+COPY --from=mt5install ["/root/.wine/drive_c/Program Files/MetaTrader 5", "/root/.wine/drive_c/Program Files/MetaTrader 5"]
+RUN mkdir -p "/root/.wine/drive_c/Program Files/MetaTrader 5/Config" && \
     if [ -f /app/servers.dat ]; then cp /app/servers.dat "/root/.wine/drive_c/Program Files/MetaTrader 5/Config/servers.dat"; fi && \
     rm -f /app/terminal64.zip.* /app/terminal64.zip && \
-    cp -a "/root/.wine/drive_c/Program Files/MetaTrader 5" /opt/MetaTrader5 && cp -a /root/.wine/drive_c/Python310 /opt/Python310 && \
     ls -la "/root/.wine/drive_c/Program Files/MetaTrader 5/"
 
 RUN chmod +x /app/start.sh
