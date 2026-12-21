@@ -50,17 +50,19 @@ if [ -f "$MT5_INI" ]; then
   fi
 fi
 
-# The bundled terminal (build 5834) is rejected by the broker: "authorization failed (Old version)".
-# Install the current MetaQuotes build over it before starting (config/servers.dat are kept).
-if [ "${MT5_RUN_SETUP:-0}" = "1" ]; then
-  echo "Installing current MetaTrader 5 build..."
-  if wget -q -O /tmp/mt5setup.exe https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe; then
-    (WINEDEBUG=err+all timeout 1500 wine /tmp/mt5setup.exe /auto >/tmp/mt5_setup.log 2>&1; echo "setup exit $?" >>/tmp/mt5_setup.log) &
-  else
-    echo "Warning: could not download mt5setup.exe"
-  fi
-  MT5_LOG_DIR="/root/.wine/drive_c/Program Files/MetaTrader 5/logs"
-  ls -la "/root/.wine/drive_c/Program Files/MetaTrader 5/" | head -30
+# The bundled terminal (build 5834) is rejected by the broker ("authorization failed (Old version)").
+# Re-download the current MetaTrader 5 at startup, exactly like MetaQuotes' own Linux script:
+# Windows 11 mode + WebView2 runtime first (the new installer needs it), then mt5setup.exe.
+if [ "${MT5_UPDATE_AT_START:-1}" = "1" ]; then
+  echo "Updating MetaTrader 5 to the current build..."
+  wine winecfg -v win11 >/dev/null 2>&1 || true
+  wget -q -O /tmp/webview2.exe "https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/f2910a1e-e5a6-4f17-b52d-7faf525d17f8/MicrosoftEdgeWebview2Setup.exe" || echo "Warning: webview2 download failed"
+  wget -q -O /tmp/mt5setup.exe "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe" || echo "Warning: mt5setup download failed"
+  [ -s /tmp/webview2.exe ] && timeout 300 wine /tmp/webview2.exe /silent /install >/tmp/webview2.log 2>&1; echo "webview2 exit: $?"
+  [ -s /tmp/mt5setup.exe ] && timeout 600 wine /tmp/mt5setup.exe /auto >/tmp/mt5_setup.log 2>&1; echo "mt5setup exit: $?"
+  pkill -f terminal64.exe 2>/dev/null || true
+  sleep 5
+  ls -la "/root/.wine/drive_c/Program Files/MetaTrader 5/terminal64.exe" || true
 fi
 
 if [ -f "$MT5_EXE" ]; then
