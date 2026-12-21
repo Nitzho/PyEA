@@ -339,17 +339,27 @@ def run_job(app, days=None, sym=None, slip=None, comm=None):
         mt5 = app.connect_and_login()
         try:
             mt5.symbol_select(sym, True)
-            info, acct, tick = mt5.symbol_info(sym), mt5.account_info(), mt5.symbol_info_tick(sym)
-            meta = {"sym": sym, "tick_size": float(info.trade_tick_size), "tick_value": float(info.trade_tick_value),
+            info = acct = tick = None
+            for _ in range(12):   # right after a terminal restart symbol_info can report tick_value/spread 0 for a while
+                info, acct, tick = mt5.symbol_info(sym), mt5.account_info(), mt5.symbol_info_tick(sym)
+                if info and float(info.trade_tick_value or 0) > 0 and tick and float(tick.ask) > 0:
+                    break
+                time.sleep(10)
+            tvv = float(info.trade_tick_value or 0)
+            if tvv <= 0:   # still unknown: contract_size * tick_size, x100 for a cent (USC) account
+                cs = float(getattr(info, "trade_contract_size", 0) or 100.0)
+                tvv = cs * float(info.trade_tick_size) * (100.0 if str(getattr(acct, "currency", "")).upper() == "USC" else 1.0)
+            spr = float(info.spread) * float(info.point)
+            meta = {"sym": sym, "tick_size": float(info.trade_tick_size), "tick_value": tvv,
                     "vmin": float(info.volume_min), "vmax": float(info.volume_max), "vstep": float(info.volume_step or info.volume_min),
-                    "spread_price": float(info.spread) * float(info.point)}
+                    "spread_price": spr if spr > 0 else 0.30}   # typical gold spread if the live one is not quoting
             balance = float(acct.balance)
             try:
-                px = float(tick.ask)
+                px = float(tick.ask) if tick and float(tick.ask) > 0 else 2400.0
                 m = mt5.order_calc_margin(mt5.ORDER_TYPE_BUY, sym, 1.0, px)
-                meta["margin_per_price_lot"] = float(m) / px if m else 0.0
+                meta["margin_per_price_lot"] = float(m) / px if m else 0.1
             except Exception:
-                meta["margin_per_price_lot"] = 0.0
+                meta["margin_per_price_lot"] = 0.1
             data = fetch(app, mt5, sym, days)
         finally:
             app.close_mt5(mt5)
