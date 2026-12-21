@@ -28,16 +28,19 @@ class _Tick:
 
 # ---------------------------------------------------------------------------------------------------------
 def _chunked_rates(app, mt5, sym, tf, want):
-    """copy_rates_from_pos in 20k-bar chunks (newest first) until `want` bars or the broker runs out of history."""
-    chunks, got, pos = [], 0, 0
-    while got < want:
-        n = min(20000, want - got)
+    """copy_rates_from_pos in chunks (newest first) until `want` bars or the broker runs out of history.
+    The terminal returns nothing for very large requests, so start at 5000 and halve on failure."""
+    chunks, got, pos, size = [], 0, 0, 5000
+    while got < want and size >= 250:
+        n = min(size, want - got)
         try:
             r = mt5.copy_rates_from_pos(sym, app.tf_const(mt5, tf), pos, n)
         except Exception:
             r = None
         if r is None or len(r) == 0:
-            break
+            size //= 2          # retry the same window with a smaller request
+            time.sleep(1)
+            continue
         chunks.append(r)
         got += len(r)
         pos += len(r)
