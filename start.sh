@@ -58,8 +58,8 @@ if [ "${MT5_UPDATE_AT_START:-1}" = "1" ]; then
   wine winecfg -v win11 >/dev/null 2>&1 || true
   wget -q -O /tmp/webview2.exe "https://msedge.sf.dl.delivery.mp.microsoft.com/filestreamingservice/files/f2910a1e-e5a6-4f17-b52d-7faf525d17f8/MicrosoftEdgeWebview2Setup.exe" || echo "Warning: webview2 download failed"
   wget -q -O /tmp/mt5setup.exe "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe" || echo "Warning: mt5setup download failed"
-  [ -s /tmp/webview2.exe ] && timeout 300 wine /tmp/webview2.exe /silent /install >/tmp/webview2.log 2>&1; echo "webview2 exit: $?"
-  [ -s /tmp/mt5setup.exe ] && timeout 600 wine /tmp/mt5setup.exe /auto >/tmp/mt5_setup.log 2>&1; echo "mt5setup exit: $?"
+  if [ -s /tmp/webview2.exe ]; then timeout 300 wine /tmp/webview2.exe /silent /install >/tmp/webview2.log 2>&1 || echo "webview2 exit/timeout: $?"; fi
+  if [ -s /tmp/mt5setup.exe ]; then timeout 600 wine /tmp/mt5setup.exe /auto >/tmp/mt5_setup.log 2>&1 || echo "mt5setup exit/timeout: $?"; fi
   pkill -f terminal64.exe 2>/dev/null || true
   sleep 5
   ls -la "/root/.wine/drive_c/Program Files/MetaTrader 5/terminal64.exe" || true
