@@ -37,7 +37,7 @@ RUN if [ -f /tmp/winehq.key ]; then \
         wget -NP /etc/apt/sources.list.d/ https://dl.winehq.org/wine-builds/ubuntu/dists/jammy/winehq-jammy.sources; \
     fi && \
     apt-get update && \
-    apt-get install -y --install-recommends winehq-stable && \
+    apt-get install -y --install-recommends winehq-staging && \
     rm -rf /var/lib/apt/lists/*
 
 # 2. Install Windows embedded Python 3.10 + numpy==1.26.4 + MetaTrader5 + rpyc==5.0.1 wheels (single install; never overlay a second numpy) into Wine drive_c
@@ -70,24 +70,22 @@ RUN pip3 install --no-cache-dir -r /app/requirements.txt && \
 # 4. Copy app files and unpack MT5 terminal + servers.dat
 COPY . /app
 
-RUN mkdir -p "/root/.wine/drive_c/Program Files/MetaTrader 5/Config" && \
-    if ls /app/terminal64.zip.* 1>/dev/null 2>&1; then \
-        cat /app/terminal64.zip.* > /tmp/terminal64.zip && \
-        unzip -q -o /tmp/terminal64.zip -d "/root/.wine/drive_c/Program Files/MetaTrader 5/" && \
-        rm -f /tmp/terminal64.zip /app/terminal64.zip.*; \
-    elif [ -f /app/terminal64.zip ]; then \
-        unzip -q -o /app/terminal64.zip -d "/root/.wine/drive_c/Program Files/MetaTrader 5/" && \
-        rm -f /app/terminal64.zip; \
-    fi && \
-    if [ -f /app/servers.dat ]; then \
-        cp /app/servers.dat "/root/.wine/drive_c/Program Files/MetaTrader 5/Config/servers.dat"; \
-    fi && \
-    if [ ! -f "/root/.wine/drive_c/Program Files/MetaTrader 5/terminal64.exe" ]; then \
-        found_exe=$(find "/root/.wine/drive_c/Program Files/MetaTrader 5" -maxdepth 3 -name "terminal64.exe" | head -n 1 || true); \
-        if [ -n "$found_exe" ]; then \
-            cp -rn "$(dirname "$found_exe")"/* "/root/.wine/drive_c/Program Files/MetaTrader 5/" || true; \
-        fi; \
-    fi && \
+# 4b. Install the CURRENT MetaTrader 5 with MetaQuotes' own installer under Wine *staging*
+# (stable Wine trips the installer's anti-debug check; the old bundled terminal is rejected by brokers).
+RUN wget -q -O /tmp/mt5setup.exe https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe && \
+    xvfb-run -a bash -c '\
+      wineboot -u >/dev/null 2>&1; sleep 5; \
+      wine winecfg -v win11 >/dev/null 2>&1; \
+      (timeout 900 wine /tmp/mt5setup.exe /auto >/tmp/mt5setup.log 2>&1 &) ; \
+      for i in $(seq 1 120); do \
+        if [ -f "/root/.wine/drive_c/Program Files/MetaTrader 5/terminal64.exe" ] && pgrep -f terminal64.exe >/dev/null; then break; fi; sleep 5; \
+      done; \
+      sleep 20; pkill -f terminal64.exe; pkill -f mt5setup; sleep 3; wineserver -k; true' && \
+    test "$(stat -c %s "/root/.wine/drive_c/Program Files/MetaTrader 5/terminal64.exe")" -gt 100000000 && \
+    rm -f /tmp/mt5setup.exe && \
+    mkdir -p "/root/.wine/drive_c/Program Files/MetaTrader 5/Config" && \
+    if [ -f /app/servers.dat ]; then cp /app/servers.dat "/root/.wine/drive_c/Program Files/MetaTrader 5/Config/servers.dat"; fi && \
+    rm -f /app/terminal64.zip.* /app/terminal64.zip && \
     ls -la "/root/.wine/drive_c/Program Files/MetaTrader 5/"
 
 RUN chmod +x /app/start.sh
