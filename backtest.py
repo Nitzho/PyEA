@@ -130,8 +130,19 @@ def simulate(app, data, meta, sigs, k0, start_balance, sc, slope_cache):
     open_tr, zones = [], {}
     burst = {"BUY": False, "SELL": False}
     trades, skipped = [], {"min_lot": 0, "margin": 0, "zone_gate": 0, "disabled": 0, "caps": 0}
-    kinds = {"solo": 0, "burst": 0, "fixed": 0}
+    kinds = {"solo": 0, "burst": 0, "fixed": 0, "ml_reentry": 0}
     uid = [0]
+    queue = []   # spec Part 5: ML-profit re-entry queue [{zkey, dir, tp, r, ...}]
+    ml_re = bool(sc.get("ml_reentry"))
+    offset_s = meta.get("server_offset_h", 0) * 3600
+    win_off = sc.get("window_offset_h")   # None = app default (UTC + TRADE_UTC_OFFSET_HOURS); a number = hours added to broker server time
+
+    def in_window(now):
+        if win_off is None:
+            h = int(((now - offset_s) / 3600.0 + app.UTC_OFFSET_H) % 24)
+        else:
+            h = int((now / 3600.0 + win_off) % 24)
+        return app.WINDOW_START_H <= h < app.WINDOW_END_H
 
     def slope(tf, now):
         d = data[tf]
@@ -155,12 +166,45 @@ def simulate(app, data, meta, sigs, k0, start_balance, sc, slope_cache):
         open_tr.remove(tr)
         trades.append({"chain": tr["chain"], "dir": tr["dir"], "kind": tr["kind"], "open_t": tr["t"], "close_t": t5[k], "entry": round(tr["entry"], 2),
                        "exit": round(exit_px, 2), "r": round(d / tr["risk_dist"], 3), "pnl": round(pnl, 2), "lots": tr["vol"], "why": why})
+        if ml_re:
+            if why == "TP" or (why == "SL" and pnl < 0):
+                queue[:] = [q for q in queue if q["zkey"] != tr["zkey"]]
+            elif why == "ML" and pnl > 0:
+                queue.append({"zkey": tr["zkey"], "dir": tr["dir"], "tp": tr["tp"], "r": tr["r"], "chain": tr["chain"], "trail": tr["trail"],
+                              "ltf": tr["ltf"], "kind": tr["kind"], "base_risk": tr["base_risk"]})
         z = zones.setdefault(tr["zkey"], {})
         if pnl < 0 and why == "SL" and not any(o["zkey"] == tr["zkey"] for o in open_tr):
             if tr["fixed"]:
                 z["disabled"] = True
             else:
                 z["sl_hit"] = True
+
+    def place(kind, risk_money, d, entry, sl, tp, r, chain, trail, ltf, zk, base_risk, k, cl):
+        """Size (risk -> lots, min lot, margin) and open one position. Returns False if it was skipped."""
+        risk_dist = abs(entry - sl)
+        lpl = risk_dist / ts * tv
+        if lpl <= 0:
+            return False
+        vol = min(vmax, math.floor(risk_money / lpl / vstep + 1e-9) * vstep)
+        if vol < vmin - 1e-12:
+            skipped["min_lot"] += 1
+            return False
+        if real and mpl > 0:
+            used = sum(mpl * o["entry"] * o["vol"] for o in open_tr)
+            free = balance + sum(floating(o, cl) for o in open_tr) - used
+            while mpl * entry * vol > free * 0.95:
+                vol = math.floor((vol - vstep) / vstep + 1e-9) * vstep
+                if vol < vmin - 1e-12:
+                    break
+            if vol < vmin - 1e-12:
+                skipped["margin"] += 1
+                return False
+        uid[0] += 1
+        open_tr.append({"id": uid[0], "chain": chain, "dir": d, "entry": entry, "sl": sl, "tp": tp, "r": r, "risk_dist": risk_dist, "trail": trail,
+                        "stage": 0, "ltf": ltf, "zkey": zk, "t": t5[k], "vol": round(vol, 8), "kind": kind, "solo": kind != "burst",
+                        "fixed": kind == "fixed", "base_risk": base_risk})
+        kinds[kind] += 1
+        return True
 
     for k in range(k0, n5):
         now = t5[k] + 300
@@ -202,6 +246,29 @@ def simulate(app, data, meta, sigs, k0, start_balance, sc, slope_cache):
             balance = max(balance, 0.0)
             break
 
+        if ml_re and queue:
+            for q in list(queue):
+                d = q["dir"]
+                passed = (hi >= q["tp"]) if d == "BUY" else (lo + spread <= q["tp"])
+                if passed:                       # TP level already passed -> the sticky note is void
+                    queue.remove(q); continue
+                if not in_window(now):
+                    continue
+                sl_ = slope(q["ltf"], now)
+                if sl_ is None or (d == "BUY" and sl_ <= 0) or (d == "SELL" and sl_ >= 0):
+                    continue
+                if len(open_tr) >= app.MAX_OPEN_POSITIONS:
+                    break
+                entry = (cl + spread + slip) if d == "BUY" else (cl - slip)
+                if (d == "BUY" and q["tp"] <= entry) or (d == "SELL" and q["tp"] >= entry):
+                    queue.remove(q); continue
+                sl_px = entry - q["r"] if d == "BUY" else entry + q["r"]      # same r_dist as the original trade
+                base = q["base_risk"]
+                money = (app.FIXED_SL_C if q["kind"] == "fixed" else
+                         balance * (base if q["kind"] == "burst" else min(app.SOLO_RISK_CAP_PCT, base)) / 100.0)
+                queue.remove(q)
+                place("ml_reentry", money, d, entry, sl_px, q["tp"], q["r"], q["chain"], q["trail"], q["ltf"], q["zkey"], base, k, cl)
+
         for s_ in sigs.get(k, ()):
             zk = s_["zkey"]
             zone = zones.setdefault(zk, {})
@@ -229,32 +296,12 @@ def simulate(app, data, meta, sigs, k0, start_balance, sc, slope_cache):
                 else:
                     plan = [("solo", balance * min(app.SOLO_RISK_CAP_PCT, s_["base_risk"]) / 100.0)]
             entry = (s_["entry"] + slip) if d == "BUY" else (s_["entry"] - slip)
-            risk_dist = abs(entry - s_["sl"])
             for kind, risk_money in plan:
                 if len(open_tr) >= app.MAX_OPEN_POSITIONS:
                     break
-                lpl = risk_dist / ts * tv
-                if lpl <= 0:
+                if not place(kind, risk_money, d, entry, s_["sl"], s_["tp"], s_["r_dist"], s_["chain"], s_["trail"], s_["ltf"], zk,
+                             s_["base_risk"], k, cl):
                     break
-                vol = min(vmax, math.floor(risk_money / lpl / vstep + 1e-9) * vstep)
-                if vol < vmin - 1e-12:
-                    skipped["min_lot"] += 1
-                    break
-                if real and mpl > 0:
-                    used = sum(mpl * o["entry"] * o["vol"] for o in open_tr)
-                    free = balance + sum(floating(o, cl) for o in open_tr) - used
-                    while mpl * entry * vol > free * 0.95:
-                        vol = math.floor((vol - vstep) / vstep + 1e-9) * vstep
-                        if vol < vmin - 1e-12:
-                            break
-                    if vol < vmin - 1e-12:
-                        skipped["margin"] += 1
-                        break
-                uid[0] += 1
-                open_tr.append({"id": uid[0], "chain": s_["chain"], "dir": d, "entry": entry, "sl": s_["sl"], "tp": s_["tp"], "r": s_["r_dist"],
-                                "risk_dist": risk_dist, "trail": s_["trail"], "stage": 0, "ltf": s_["ltf"], "zkey": zk, "t": t5[k],
-                                "vol": round(vol, 8), "kind": kind, "solo": kind != "burst", "fixed": kind == "fixed"})
-                kinds[kind] += 1
                 if kind == "fixed":
                     zone["reentry_used"] = True
                 if kind == "burst":
@@ -287,6 +334,9 @@ SCENARIOS = [
     {"name": "B_real_broker_burst_no_costs", "burst": True, "slip": 0.0, "comm": 0.0, "real": True},
     {"name": "C_real_broker_burst_slippage_commission", "burst": True, "slip": 0.2, "comm": 7.0, "real": True},
     {"name": "D_real_broker_NO_burst_slippage_commission", "burst": False, "slip": 0.2, "comm": 7.0, "real": True},
+    {"name": "E_SPEC_ML_reentry_ideal_no_costs", "burst": True, "slip": 0.0, "comm": 0.0, "real": False, "ml_reentry": True},
+    {"name": "F_SPEC_ML_reentry_real_broker_no_costs", "burst": True, "slip": 0.0, "comm": 0.0, "real": True, "ml_reentry": True},
+    {"name": "G_SPEC_ML_reentry_real_broker_slippage_commission", "burst": True, "slip": 0.2, "comm": 7.0, "real": True, "ml_reentry": True},
 ]
 
 
@@ -328,6 +378,48 @@ def sma_baseline(data, sym_meta, days):
 
 
 # ---------------------------------------------------------------------------------------------------------
+_CACHE = {}
+
+
+def run_scenarios(app, slip=None, comm=None, progress=None):
+    """Simulate every scenario on the cached data/signals (fast; no MT5 needed)."""
+    c = _CACHE
+    scs = [dict(sc) for sc in SCENARIOS]
+    for sc in scs:
+        if sc["slip"] and slip is not None:
+            sc["slip"] = float(slip)
+        if sc["comm"] and comm is not None:
+            sc["comm"] = float(comm)
+    slope_cache, results = {}, {}
+    for i, sc in enumerate(scs):
+        results[sc["name"]] = simulate(app, c["data"], c["meta"], c["sigs"], c["k0"], c["balance"], sc, slope_cache)
+        if progress:
+            progress((i + 1) / len(scs))
+    return results
+
+
+def resim(app, slip=None, comm=None):
+    """Re-run all scenarios on the data cached by the last full run."""
+    if not _CACHE or BT["status"] in ("fetching", "running"):
+        return False
+    BT.update(status="running", progress=0.0)
+    try:
+        res = dict(BT["result"] or {})
+        res["scenarios"] = run_scenarios(app, slip, comm, progress=lambda p: BT.update(progress=round(p, 3)))
+        BT.update(status="done", progress=1.0, finished=time.time(), result=res)
+    except Exception as e:
+        BT.update(status="error", error=str(e))
+        app.log_event("ERROR", "BACKTEST", f"resim failed: {e}", {"trace": traceback.format_exc()})
+    return True
+
+
+def resim_async(app, slip=None, comm=None):
+    if not _CACHE or _lock.locked() or BT["status"] in ("fetching", "running"):
+        return False
+    threading.Thread(target=resim, args=(app, slip, comm), daemon=True).start()
+    return True
+
+
 def run_job(app, days=None, sym=None, slip=None, comm=None):
     """Fetch history from MT5 and run all scenarios + baseline. One run at a time."""
     if not _lock.acquire(blocking=False):
@@ -368,16 +460,9 @@ def run_job(app, days=None, sym=None, slip=None, comm=None):
         eff_days = int(min(days, max(have_days - 12, 2)))  # keep ~12 days of warm-up before the first simulated bar
         BT.update(status="running", progress=0.0)
         sigs, k0 = precompute_signals(app, data, meta, eff_days, progress=lambda p: BT.update(progress=round(p, 3)))
-        scs = [dict(sc) for sc in SCENARIOS]
-        for sc in scs:
-            if sc["slip"]:
-                sc["slip"] = float(slip) if slip is not None else sc["slip"]
-            if sc["comm"]:
-                sc["comm"] = float(comm) if comm is not None else sc["comm"]
-        slope_cache, results = {}, {}
-        for i, sc in enumerate(scs):
-            results[sc["name"]] = simulate(app, data, meta, sigs, k0, balance, sc, slope_cache)
-            BT.update(progress=round(0.5 + 0.5 * (i + 1) / len(scs), 3))
+        _CACHE.update(data=data, meta=meta, sigs=sigs, k0=k0, balance=balance)
+        BT.update(progress=0.55)
+        results = run_scenarios(app, slip, comm, progress=lambda p: BT.update(progress=round(0.55 + 0.45 * p, 3)))
         res = {"symbol": sym, "days_requested": days, "days_simulated": eff_days, "history_days_available": have_days,
                "signal_bars": len(sigs), "scenarios": results, "baseline_sma12_48": sma_baseline(data, meta, eff_days),
                "bars": {tf: len(v[0]) for tf, v in data.items()}, "sym_meta": meta,

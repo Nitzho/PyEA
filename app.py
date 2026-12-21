@@ -1758,6 +1758,8 @@ def backtest_route():
     if request.args.get("run"):
         started = backtest.start_async(sys.modules[__name__], request.args.get("days", type=int),
                                        request.args.get("slip", type=float), request.args.get("comm", type=float))
+    elif request.args.get("sim"):   # fast re-simulation on the cached data (after a code change to the scenarios)
+        started = backtest.resim_async(sys.modules[__name__], request.args.get("slip", type=float), request.args.get("comm", type=float))
     bt = backtest.BT
     return jsonify({"success": True, "status": bt["status"], "progress": bt["progress"], "error": bt["error"], "rerun_started": started,
                     "finished": bt["finished"], "result": bt["result"]}), 200
