@@ -2,6 +2,8 @@ import math
 import os
 import json
 import rpyc
+import sys
+import backtest
 import threading
 import traceback
 import time as time_module
@@ -248,14 +250,15 @@ def connect_and_login(retries=4, retry_delay=3):
     raise RuntimeError(f"MT5 Login Failed after {retries} attempts: {last_err}")
 
 
-def close_mt5(mt5):
-    """Safely closes MT5 session and underlying RPyC socket."""
+def close_mt5(mt5, shutdown=False):
+    """Closes this client's RPyC socket. The shared terminal session is NOT shut down (that would cut the engine's session)."""
     if mt5 is None:
         return
-    try:
-        mt5.shutdown()
-    except Exception:
-        pass
+    if shutdown:
+        try:
+            mt5.shutdown()
+        except Exception:
+            pass
     try:
         if hasattr(mt5, "_MetaTrader5__conn") and mt5._MetaTrader5__conn is not None:
             mt5._MetaTrader5__conn.close()
@@ -475,10 +478,10 @@ def swings(h, l, w=SWING_W):
     return hi, lo
 
 
-def get_1d_week_bias(t, o, h, l, c):
+def get_1d_week_bias(t, o, h, l, c, now=None):
     """Weekly bias from the last two COMPLETED weekly candles built from D1 (w2 = 2 weeks ago, w1 = last week)."""
     weeks, order = {}, []
-    cur = datetime.now(timezone.utc).isocalendar()[:2]
+    cur = (datetime.fromtimestamp(now, timezone.utc) if now else datetime.now(timezone.utc)).isocalendar()[:2]
     for i in range(len(t)):
         key = datetime.fromtimestamp(t[i], timezone.utc).isocalendar()[:2]
         if key == cur:
@@ -500,7 +503,7 @@ def get_1d_week_bias(t, o, h, l, c):
 
 
 # ---- Signal chains ------------------------------------------------------------------------------------
-def evaluate_chain(mt5, sym, chain, sym_info, tick, cache, min_sl=MIN_SL_PRICE):
+def evaluate_chain(mt5, sym, chain, sym_info, tick, cache, min_sl=MIN_SL_PRICE, now_ts=None):
     """One chain. HTF (<=7d), LTF (<=3d) and, if present, MTF (<=5d) FVGs of the trade direction must overlap the Entry-TF
     candle, with stoch_slope > 0 (buy) / < 0 (sell) on the Entry TF. SL from SL_TF swings, TP from HTF/LTF swings."""
     tfs = chain["tfs"]
@@ -526,7 +529,7 @@ def evaluate_chain(mt5, sym, chain, sym_info, tick, cache, min_sl=MIN_SL_PRICE):
     direction = "BUY" if se["slope"] > 0 else "SELL"
     rep["bias"] = direction
     if chain["weekly"]:
-        wb = get_1d_week_bias(*cache["D1"])
+        wb = get_1d_week_bias(*cache["D1"], now=now_ts)
         rep["week_bias"] = wb
         if wb != direction:
             rep["reason"] = f"1D weekly bias {wb} does not match {direction}"
@@ -1170,6 +1173,7 @@ if MISSING_ENV:
     log_event("ERROR", "CONFIG", f"Missing Railway variables: {', '.join(MISSING_ENV)}. Trading and login are disabled until they are set.")
 
 threading.Thread(target=auto_scheduler_loop, daemon=True).start()
+threading.Thread(target=backtest.startup_job, args=(sys.modules[__name__],), daemon=True).start()
 
 
 # --- AUTH & FLASK ENDPOINTS ---
@@ -1590,7 +1594,7 @@ def all_screenshot():
         sections.append((f"Open trades by this EA ({len(rows)})", table(rows, ["symbol", "type", "volume", "open", "now", "sl", "tp", "profit", "comment"])))
         try:
             now = datetime.now(timezone.utc)
-            deals = mt5.history_deals_get(now - timedelta(days=7), now) or []
+            deals = mt5.history_deals_get(int((now - timedelta(days=7)).timestamp()), int(now.timestamp()) + 86400) or []
             drows = [{"time": datetime.fromtimestamp(d.time, timezone.utc).strftime("%m-%d %H:%M"), "symbol": d.symbol,
                       "type": "BUY" if d.type == 0 else "SELL", "entry": "in" if d.entry == 0 else "out", "volume": d.volume,
                       "price": d.price, "profit": d.profit, "comment": d.comment}
@@ -1616,10 +1620,28 @@ def all_screenshot():
             sections.append(("Timeframe bars (D1,H4,H1,M30,M15,M5)", table(trows, ["symbol", "D1", "H4", "H1", "M30", "M15", "M5"])))
         except Exception as exc:
             sections.append(("Timeframes", f"<p class=m>error: {_h.escape(str(exc))}</p>"))
+        try:
+            sp = starter_probe(mt5)
+            flat = {"phase": sp.get("phase"), "window_open": sp.get("window_open"), "chosen_pair": sp.get("chosen_pair"),
+                    "30M-5M": (sp.get("chain_30M-5M") or {}).get("reason") or "SETUP READY", "margin_needed": sp.get("margin_needed_for_starter_lots"),
+                    "free_margin": sp.get("free_margin"), "verdict": sp.get("verdict")}
+            sections.append(("Starter status", table([flat], list(flat))))
+        except Exception as exc:
+            sections.append(("Starter status", f"<p class=m>error: {_h.escape(str(exc))}</p>"))
     except Exception as exc:
         sections.append(("MT5 connection", f"<p class=m>error: {_h.escape(str(exc))}</p>"))
     finally:
         close_mt5(mt5)
+    try:
+        bt = backtest.BT
+        r = bt.get("result") or {}
+        row = {"status": bt["status"], "progress": bt["progress"], "error": bt["error"], "days": r.get("days"), "return_%": r.get("return_pct"),
+               "max_dd_%": r.get("max_drawdown_pct"), "sized": (r.get("sized_trades") or {}).get("trades"),
+               "all_signals": (r.get("all_signals_unsized") or {}).get("trades"), "skipped_min_lot": (r.get("skipped") or {}).get("min_lot"),
+               "sma12/48 trades": (r.get("baseline_sma12_48") or {}).get("trades")}
+        sections.append(("Backtest (startup, exact strategy) - details at /backtest", table([row], list(row))))
+    except Exception as exc:
+        sections.append(("Backtest", f"<p class=m>error: {_h.escape(str(exc))}</p>"))
     xs = load_state().get("xau") or {}
     cfg = {"local_time": f"{local_now():%H:%M} (UTC{UTC_OFFSET_H:+g})", "window": "06:00-17:59 local", "chain_risk_pct": {c["name"]: c["risk"] for c in XAU_CHAINS},
            "starter": (xs.get("starter") or {}).get("phase"), "tracked_trades": len(xs.get("pos") or {}), "last_scan": load_state().get("last_scan")}
@@ -1641,6 +1663,71 @@ def all_screenshot():
 
 
 
+
+
+def starter_probe(mt5):
+    """Read-only: what the starter would do right now (cheapest pair, its 30M-5M verdict, margin for 5 lots)."""
+    st = (load_state().get("xau") or {}).get("starter") or {}
+    out = {"phase": st.get("phase"), "state": st, "window_open": is_market_open(), "local_time": f"{local_now():%Y-%m-%d %H:%M}",
+           "target_lots": STARTER_LOTS, "rule": "cheapest-spread tradable pair (all broker symbols) -> valid 30M-5M setup -> 5 lots, only if margin allows"}
+    sym, rows = lowest_spread_symbol(mt5)
+    out["cheapest_pairs_spread_cost_per_lot"] = dict(sorted(rows.items(), key=lambda kv: kv[1])[:10])
+    out["chosen_pair"] = sym
+    acct = mt5.account_info()
+    out["free_margin"] = float(acct.margin_free) if acct else None
+    if not sym:
+        out["verdict"] = "no tradable symbol with a fresh tick (market closed?)"
+        return out
+    info, tick = mt5.symbol_info(sym), mt5.symbol_info_tick(sym)
+    chain = next(c for c in XAU_CHAINS if c["name"] == "30M-5M")
+    min_sl = MIN_SL_PRICE if sym.upper().startswith("XAU") else 10 * float(info.point)
+    s_, rep_ = evaluate_chain(mt5, sym, chain, info, tick, {}, min_sl=min_sl)
+    out["chain_30M-5M"] = {k: rep_.get(k) for k in ("bias", "main", "slope", "ht_strong", "lt_strong", "reason")}
+    vol = min(STARTER_LOTS, float(info.volume_max))
+    margins = {}
+    for name, ot in (("BUY", mt5.ORDER_TYPE_BUY), ("SELL", mt5.ORDER_TYPE_SELL)):
+        try:
+            margins[name] = mt5.order_calc_margin(ot, sym, vol, float(tick.ask if name == "BUY" else tick.bid))
+        except Exception:
+            margins[name] = None
+    out["margin_needed_for_starter_lots"] = {"lots": vol, **margins}
+    if s_:
+        need = margins.get(s_["action"])
+        out["setup"] = {"action": s_["action"], "entry": s_["entry"], "sl": s_["sl"], "tp": s_["tp"], "rr": s_["rr"]}
+        out["verdict"] = ("WOULD OPEN" if need is not None and acct and need <= float(acct.margin_free)
+                          else f"valid setup but margin {need} > free margin {out['free_margin']} -> starter would be SKIPPED")
+    else:
+        out["verdict"] = "waiting: no valid 30M-5M setup on the chosen pair"
+    return out
+
+
+@app.route("/starter-status", methods=["GET"])
+def starter_status():
+    if not is_authorized():
+        return jsonify({"error": "Unauthorized"}), 401
+    mt5 = None
+    try:
+        mt5 = connect_and_login()
+        return jsonify({"success": True, **starter_probe(mt5)}), 200
+    except Exception as e:
+        log_event("ERROR", "STARTER_STATUS", str(e))
+        return jsonify({"success": False, "error": str(e)}), 500
+    finally:
+        close_mt5(mt5)
+
+
+@app.route("/backtest", methods=["GET"])
+def backtest_route():
+    """Backtest of the exact live strategy on history fetched from MT5 at startup. ?run=1[&days=N] re-runs it (max 60 days)."""
+    if not is_authorized():
+        return jsonify({"error": "Unauthorized"}), 401
+    started = None
+    if request.args.get("run"):
+        days = request.args.get("days", type=int)
+        started = backtest.start_async(sys.modules[__name__], days)
+    bt = backtest.BT
+    return jsonify({"success": True, "status": bt["status"], "progress": bt["progress"], "error": bt["error"], "rerun_started": started,
+                    "finished": bt["finished"], "result": bt["result"]}), 200
 
 
 @app.route("/test-all", methods=["GET"])
