@@ -78,9 +78,9 @@ RUN wget -q -O /tmp/mt5setup.exe https://download.mql5.com/cdn/web/metaquotes.so
       wine winecfg -v win11 >/dev/null 2>&1; \
       (timeout 900 wine /tmp/mt5setup.exe /auto >/tmp/mt5setup.log 2>&1 &) ; \
       for i in $(seq 1 120); do \
-        if [ -f "/root/.wine/drive_c/Program Files/MetaTrader 5/terminal64.exe" ] && pgrep -f terminal64.exe >/dev/null; then break; fi; sleep 5; \
+        if [ "$(stat -c %s "/root/.wine/drive_c/Program Files/MetaTrader 5/terminal64.exe" 2>/dev/null || echo 0)" -gt 100000000 ]; then break; fi; sleep 5; \
       done; \
-      sleep 20; pkill -f terminal64.exe; pkill -f mt5setup; sleep 3; wineserver -k; true' && \
+      sleep 20; wineserver -k; sleep 3; true' && \
     test "$(stat -c %s "/root/.wine/drive_c/Program Files/MetaTrader 5/terminal64.exe")" -gt 100000000 && \
     rm -f /tmp/mt5setup.exe && \
     mkdir -p "/root/.wine/drive_c/Program Files/MetaTrader 5/Config" && \
