@@ -717,42 +717,66 @@ def spread_cost_per_lot(sym_info):
     return spread * point / tick_size * tick_val
 
 
+LAST_PAIR_SCAN = {}
+
+
 def lowest_spread_symbol(mt5, max_check=15):
     """Scan EVERY symbol the broker offers (not a fixed list); return the tradable one with the lowest spread cost per lot
-    that has a fresh tick (so closed markets are skipped). Returns (symbol, {symbol: cost} for the cheapest candidates)."""
+    that has a live tick (tick time within 10 min of the newest tick seen; MT5 tick times are broker-server time, not UTC).
+    Returns (symbol, {symbol: cost} for the cheapest candidates). Diagnostics go to LAST_PAIR_SCAN."""
+    diag = {"symbols": 0, "tradable": 0, "with_cost": 0, "ticks_checked": 0, "fresh": 0, "sample": []}
+    LAST_PAIR_SCAN.clear(); LAST_PAIR_SCAN.update(diag)
     try:
         allsyms = mt5.symbols_get() or []
-    except Exception:
+    except Exception as exc:
         allsyms = []
+        diag["error"] = f"symbols_get: {exc}"
+    diag["symbols"] = len(allsyms)
+    full = getattr(mt5, "SYMBOL_TRADE_MODE_FULL", 4)
     cands = []
     for si in allsyms:
         try:
-            if getattr(si, "trade_mode", 0) != getattr(mt5, "SYMBOL_TRADE_MODE_FULL", 4):
+            if int(getattr(si, "trade_mode", 0)) != int(full):
                 continue
+            diag["tradable"] += 1
             cost = spread_cost_per_lot(si)
             if cost is not None and cost >= 0:
                 cands.append((cost, si.name))
         except Exception:
             continue
+    diag["with_cost"] = len(cands)
     cands.sort()
-    rows, best = {}, None
+    ticks = []
     for cost, name in cands[:max_check * 4]:
         try:
             mt5.symbol_select(name, True)
             tick = mt5.symbol_info_tick(name)
-            if not tick or float(tick.bid) <= 0 or abs(time_module.time() - float(tick.time)) > 600:
-                continue
-            si = mt5.symbol_info(name)
-            cost = spread_cost_per_lot(si)
+            diag["ticks_checked"] += 1
+            if tick and float(tick.bid) > 0 and float(tick.time) > 0:
+                ticks.append((name, float(tick.time)))
+            if len(diag["sample"]) < 5:
+                diag["sample"].append({"name": name, "cost": round(cost, 4), "tick_time": getattr(tick, "time", None), "bid": getattr(tick, "bid", None)})
         except Exception:
             continue
-        if cost is None:
-            continue
-        rows[name] = round(cost, 4)
-        if best is None or cost < rows[best]:
-            best = name
-        if len(rows) >= max_check:
-            break
+    rows, best = {}, None
+    if ticks:
+        newest = max(t for _n, t in ticks)
+        for name, tt in ticks:
+            if newest - tt > 600:
+                continue
+            try:
+                cost = spread_cost_per_lot(mt5.symbol_info(name))
+            except Exception:
+                continue
+            if cost is None:
+                continue
+            diag["fresh"] += 1
+            rows[name] = round(cost, 4)
+            if best is None or cost < rows[best]:
+                best = name
+            if len(rows) >= max_check:
+                break
+    LAST_PAIR_SCAN.update(diag)
     return best, rows
 
 
@@ -1673,6 +1697,7 @@ def starter_probe(mt5):
     sym, rows = lowest_spread_symbol(mt5)
     out["cheapest_pairs_spread_cost_per_lot"] = dict(sorted(rows.items(), key=lambda kv: kv[1])[:10])
     out["chosen_pair"] = sym
+    out["scan_diagnostics"] = dict(LAST_PAIR_SCAN)
     acct = mt5.account_info()
     out["free_margin"] = float(acct.margin_free) if acct else None
     if not sym:
