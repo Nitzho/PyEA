@@ -500,7 +500,7 @@ def get_1d_week_bias(t, o, h, l, c):
 
 
 # ---- Signal chains ------------------------------------------------------------------------------------
-def evaluate_chain(mt5, sym, chain, sym_info, tick, cache):
+def evaluate_chain(mt5, sym, chain, sym_info, tick, cache, min_sl=MIN_SL_PRICE):
     """One chain. HTF (<=7d), LTF (<=3d) and, if present, MTF (<=5d) FVGs of the trade direction must overlap the Entry-TF
     candle, with stoch_slope > 0 (buy) / < 0 (sell) on the Entry TF. SL from SL_TF swings, TP from HTF/LTF swings."""
     tfs = chain["tfs"]
@@ -565,8 +565,8 @@ def evaluate_chain(mt5, sym, chain, sym_info, tick, cache):
         rep["reason"] = "swing TP/SL order check failed (buy: sl < entry < tp, sell: tp < entry < sl)"
         return None, rep
     r_dist = abs(entry - sl)
-    if r_dist < MIN_SL_PRICE:
-        rep["reason"] = f"stop distance {round(r_dist, 2)} is below the {MIN_SL_PRICE}-point minimum"
+    if r_dist < min_sl:
+        rep["reason"] = f"stop distance {round(r_dist, 2)} is below the {min_sl}-point minimum"
         return None, rep
     if chain["max_rr"] is not None and abs(tp - entry) > chain["max_rr"] * r_dist:
         tp = entry + chain["max_rr"] * r_dist if direction == "BUY" else entry - chain["max_rr"] * r_dist
@@ -714,18 +714,42 @@ def spread_cost_per_lot(sym_info):
     return spread * point / tick_size * tick_val
 
 
-def lowest_spread_symbol(mt5):
-    best, rows = None, {}
-    for b in BASE_SYMBOLS:
-        sym = b + SYMBOL_SUFFIX
+def lowest_spread_symbol(mt5, max_check=15):
+    """Scan EVERY symbol the broker offers (not a fixed list); return the tradable one with the lowest spread cost per lot
+    that has a fresh tick (so closed markets are skipped). Returns (symbol, {symbol: cost} for the cheapest candidates)."""
+    try:
+        allsyms = mt5.symbols_get() or []
+    except Exception:
+        allsyms = []
+    cands = []
+    for si in allsyms:
         try:
-            mt5.symbol_select(sym, True)
-            cost = spread_cost_per_lot(mt5.symbol_info(sym))
+            if getattr(si, "trade_mode", 0) != getattr(mt5, "SYMBOL_TRADE_MODE_FULL", 4):
+                continue
+            cost = spread_cost_per_lot(si)
+            if cost is not None and cost >= 0:
+                cands.append((cost, si.name))
         except Exception:
-            cost = None
-        rows[sym] = cost
-        if cost is not None and (best is None or cost < rows[best]):
-            best = sym
+            continue
+    cands.sort()
+    rows, best = {}, None
+    for cost, name in cands[:max_check * 4]:
+        try:
+            mt5.symbol_select(name, True)
+            tick = mt5.symbol_info_tick(name)
+            if not tick or float(tick.bid) <= 0 or abs(time_module.time() - float(tick.time)) > 600:
+                continue
+            si = mt5.symbol_info(name)
+            cost = spread_cost_per_lot(si)
+        except Exception:
+            continue
+        if cost is None:
+            continue
+        rows[name] = round(cost, 4)
+        if best is None or cost < rows[best]:
+            best = name
+        if len(rows) >= max_check:
+            break
     return best, rows
 
 
@@ -815,12 +839,18 @@ def run_starter(mt5, x):
     sym, costs = lowest_spread_symbol(mt5)
     if not sym:
         return
-    setups, _ = xau_setups(mt5, sym)
-    if not setups:
-        return
-    s = setups[0]
-    order_type = mt5.ORDER_TYPE_BUY if s["action"] == "BUY" else mt5.ORDER_TYPE_SELL
     sym_info = mt5.symbol_info(sym)
+    tick = mt5.symbol_info_tick(sym)
+    chain = next(c for c in XAU_CHAINS if c["name"] == "30M-5M")
+    min_sl = MIN_SL_PRICE if sym.upper().startswith("XAU") else 10 * float(sym_info.point)
+    try:
+        s, rep = evaluate_chain(mt5, sym, chain, sym_info, tick, {}, min_sl=min_sl)
+    except Exception as exc:
+        s, rep = None, {"reason": f"error: {exc}"}
+    st["last_check"] = {"symbol": sym, "reason": rep.get("reason")}
+    if not s:
+        return
+    order_type = mt5.ORDER_TYPE_BUY if s["action"] == "BUY" else mt5.ORDER_TYPE_SELL
     vol = min(STARTER_LOTS, float(sym_info.volume_max))
     margin = mt5.order_calc_margin(order_type, sym, vol, s["entry"])
     acct = mt5.account_info()
