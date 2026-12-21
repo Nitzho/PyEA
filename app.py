@@ -931,19 +931,39 @@ def default_state():
     return {"xau": new_xau_state(), "last_scan": None}
 
 
+_engine_mt5 = None   # persistent MT5 session reused by every cycle (the bot "stares" at the market continuously)
+
+
+def _engine_session():
+    """Reuse the live MT5 session; reconnect only if it is gone (a route's shutdown() or a terminal restart can kill it)."""
+    global _engine_mt5
+    if _engine_mt5 is not None:
+        try:
+            if _engine_mt5.account_info() is not None:
+                return _engine_mt5
+        except Exception:
+            pass
+        close_mt5(_engine_mt5)
+        _engine_mt5 = None
+        log_event("WARN", "ENGINE", "MT5 session lost - reconnecting")
+    _engine_mt5 = connect_and_login()
+    return _engine_mt5
+
+
 def run_cycle():
     """One engine pass: exits/trailing -> starter -> new entries (entries only inside 06:00-17:59 local time)."""
+    global _engine_mt5
     if not scan_lock.acquire(blocking=False):
         return
-    mt5 = None
     try:
         state = load_state()
         x = state.setdefault("xau", new_xau_state())
         for k, v in new_xau_state().items():
             x.setdefault(k, v)
         if not is_market_open() and not x["pos"] and x["starter"]["phase"] != "open":
-            return  # nothing to manage and outside the window: do not even connect
-        mt5 = connect_and_login()
+            return  # nothing to manage and outside the window: stay idle
+        before = json.dumps(x, sort_keys=True, default=str)
+        mt5 = _engine_session()
         monitor_positions(mt5, x)
         run_starter(mt5, x)
         if is_market_open() and x["starter"]["phase"] in ("done", "skipped"):
@@ -953,25 +973,32 @@ def run_cycle():
                 setups, _ = xau_setups(mt5, sym)
                 for s in setups:
                     open_setup_trades(mt5, x, s, sym_info)
-        state["last_scan"] = datetime.now(timezone.utc).isoformat()
-        save_state(state)
+        if json.dumps(x, sort_keys=True, default=str) != before or time_module.time() - _last_save[0] > 30:
+            state["last_scan"] = datetime.now(timezone.utc).isoformat()
+            save_state(state)
+            _last_save[0] = time_module.time()
     except Exception as e:
         log_event("ERROR", "ENGINE", f"cycle failed: {e}", {"trace": traceback.format_exc()})
+        close_mt5(_engine_mt5)
+        _engine_mt5 = None
     finally:
-        close_mt5(mt5)
         scan_lock.release()
+
+
+_last_save = [0.0]
 
 
 background_scan_and_trade = run_cycle
 
 
 def auto_scheduler_loop():
-    """Engine runs every 60 s (every 15 s while the starter trade is open)."""
+    """Engine polls the market continuously: one persistent MT5 session, a pass every LOOP_SECONDS (default 2)."""
     time_module.sleep(30)
+    gap = max(0.5, _env_float("LOOP_SECONDS", 2))
     while True:
+        t0 = time_module.time()
         run_cycle()
-        fast = (load_state().get("xau", {}).get("starter", {}).get("phase") == "open")
-        time_module.sleep(15 if fast else 60)
+        time_module.sleep(max(0.2, gap - (time_module.time() - t0)))
 
 
 
