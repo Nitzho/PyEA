@@ -34,6 +34,21 @@ XVFB_PID=$!
 
 sleep 2
 
+# Self-heal: if the prefix built into the image is incomplete (kernel32 missing -> "could not load kernel32.dll"),
+# recreate it and restore the MT5 + Python copies saved at build time in /opt.
+echo "wine: $(wine --version 2>&1 | head -1); kernel32: $(ls -la "$WINEPREFIX/drive_c/windows/system32/kernel32.dll" 2>&1 | head -1)"
+if [ ! -s "$WINEPREFIX/drive_c/windows/system32/kernel32.dll" ] || [ ! -f "$MT5_EXE" ]; then
+  echo "Wine prefix incomplete - rebuilding it"
+  rm -rf "$WINEPREFIX"
+  wineboot -i >/dev/null 2>&1 || true
+  wineserver -w 2>/dev/null || true
+  mkdir -p "$WINEPREFIX/drive_c/Program Files"
+  [ -d /opt/MetaTrader5 ] && cp -a /opt/MetaTrader5 "$WINEPREFIX/drive_c/Program Files/MetaTrader 5"
+  [ -d /opt/Python310 ] && cp -a /opt/Python310 "$WINEPREFIX/drive_c/Python310"
+  wine winecfg -v win11 >/dev/null 2>&1 || true
+  echo "kernel32 after rebuild: $(ls -la "$WINEPREFIX/drive_c/windows/system32/kernel32.dll" 2>&1 | head -1)"
+fi
+
 # Initialize Wine prefix cleanly without Mono/Gecko popups
 wineboot -u || true
 sleep 5

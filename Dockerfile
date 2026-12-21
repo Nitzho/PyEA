@@ -79,6 +79,7 @@ RUN wget -q -O /tmp/mt5setup.exe https://download.mql5.com/cdn/web/metaquotes.so
     mkdir -p "/root/.wine/drive_c/Program Files/MetaTrader 5/Config" && \
     if [ -f /app/servers.dat ]; then cp /app/servers.dat "/root/.wine/drive_c/Program Files/MetaTrader 5/Config/servers.dat"; fi && \
     rm -f /app/terminal64.zip.* /app/terminal64.zip && \
+    cp -a "/root/.wine/drive_c/Program Files/MetaTrader 5" /opt/MetaTrader5 && cp -a /root/.wine/drive_c/Python310 /opt/Python310 && \
     ls -la "/root/.wine/drive_c/Program Files/MetaTrader 5/"
 
 RUN chmod +x /app/start.sh
