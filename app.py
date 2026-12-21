@@ -1668,11 +1668,10 @@ def all_screenshot():
     try:
         bt = backtest.BT
         r = bt.get("result") or {}
-        row = {"status": bt["status"], "progress": bt["progress"], "error": bt["error"], "days": r.get("days"), "return_%": r.get("return_pct"),
-               "max_dd_%": r.get("max_drawdown_pct"), "sized": (r.get("sized_trades") or {}).get("trades"),
-               "all_signals": (r.get("all_signals_unsized") or {}).get("trades"), "skipped_min_lot": (r.get("skipped") or {}).get("min_lot"),
-               "sma12/48 trades": (r.get("baseline_sma12_48") or {}).get("trades")}
-        sections.append(("Backtest (startup, exact strategy) - details at /backtest", table([row], list(row))))
+        rows = [{"scenario": n, "end_balance": v["end_balance"], "return_%": v["return_pct"], "max_dd_%": v["max_drawdown_pct"],
+                 "trades": v["all"].get("trades"), "blown": bool(v["blown"])} for n, v in (r.get("scenarios") or {}).items()]
+        rows = rows or [{"scenario": "status: " + str(bt["status"]), "end_balance": bt["progress"], "return_%": bt["error"]}]
+        sections.append((f"Backtest ({r.get('days_simulated', '?')} days) - details at /backtest", table(rows, ["scenario", "end_balance", "return_%", "max_dd_%", "trades", "blown"])))
     except Exception as exc:
         sections.append(("Backtest", f"<p class=m>error: {_h.escape(str(exc))}</p>"))
     xs = load_state().get("xau") or {}
@@ -1757,8 +1756,8 @@ def backtest_route():
         return jsonify({"error": "Unauthorized"}), 401
     started = None
     if request.args.get("run"):
-        days = request.args.get("days", type=int)
-        started = backtest.start_async(sys.modules[__name__], days)
+        started = backtest.start_async(sys.modules[__name__], request.args.get("days", type=int),
+                                       request.args.get("slip", type=float), request.args.get("comm", type=float))
     bt = backtest.BT
     return jsonify({"success": True, "status": bt["status"], "progress": bt["progress"], "error": bt["error"], "rerun_started": started,
                     "finished": bt["finished"], "result": bt["result"]}), 200
